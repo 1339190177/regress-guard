@@ -400,10 +400,14 @@ def test_aging_buckets_and_stale(tmp_path, monkeypatch):
 
 
 def test_backlog_verb_prints_and_reads_only(tmp_path, monkeypatch, capsys):
-    """backlog verb：打印分布+候选；台账内容字节不变（只读不代裁）。"""
+    """backlog verb：打印分布+候选；台账内容字节不变（只读不代裁）。
+
+    夹具取龄相对真实时钟：_backlog 内部的 aging() 不接 now（读墙钟），夹具
+    钉死日期会随日历漂桶——2026-10-29 钉死版在 11-18（10 天那条跨过 30 天
+    线）起确定性红。相对取龄同款见 test_blocked_repush_after_resolve_or_expiry。"""
     import datetime as dt
     notify = _load(NOTIFY, "notify_backlog_mod")
-    now = dt.datetime(2026, 10, 29, 12, 0, 0)
+    now = dt.datetime.now()
     path = _aging_ledger(tmp_path, monkeypatch, now)
     before = path.read_text(encoding="utf-8")
     rc = notify.main(["backlog"])
