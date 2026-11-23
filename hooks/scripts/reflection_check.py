@@ -1,10 +1,21 @@
 #!/usr/bin/env python3
-"""Stop hook：AI 准备结束当前轮次时注入"反思提醒"。
+"""Stop hook：AI 准备结束当前轮次时做"反思检查"。
 
-不阻断（exit 0），只注入 additionalContext 提醒 AI 自查。
+分两级（批230，评审 P0-2）：
 
-ZCode 的 Stop 事件在 AI 生成完回复准备结束时触发，
-通过 additionalContext 注入反思清单，让 AI 自查后再输出最终回复。
+- **续行级**（未处置的用户纠正、急性失败风暴）：以退出码 2 请求宿主让模型
+  再跑一轮，续行文本走 stderr。ZCode 只在 Stop 钩子请求续行时才把文本送入
+  下一轮（`shouldContinueAfterStopHooks`），dsh 适配层对退出码 2 走 steer——
+  旧实现一律 exit 0 + additionalContext，九项检查从未到达模型。
+- **提醒级**（其余检查）：维持 exit 0 + additionalContext 的旧形态。
+
+配额（两宿主一视同仁，dsh 没有「每轮最多 3 次」的宿主上限）：同一事由
+10 分钟冷却、每会话最多 2 次；每会话每小时总计 6 次；宿主已标明本轮是
+续行态时不再续。开关：env RG_STOP_CONTINUE=off 或项目 config
+`stop_continue.enabled=false`。
+
+项目目录从宿主给的目录起向上找含 .regress 的目录——旧实现不上溯，会话
+开在嵌套子仓时被判「未接入」，Stop 层在本仓自己的会话里从未生成过（评审 H8）。
 """
 import sys
 
@@ -25,6 +36,7 @@ except ImportError:
 import os
 import json
 import glob
+import hashlib
 import re
 import tempfile
 import time
@@ -217,13 +229,139 @@ def _stable_failure_sigs(project_dir):
         return set()
 
 
+# ─── 批230（评审 P0-2）：续行分级与配额 ──────────────────────────
+
+# 续行级：未处置的用户纠正、急性失败风暴（批准时的默认：只开这两类）
+CONTINUE_KINDS = ("correction", "acute_failure")
+_STOP_CONT_COOLDOWN_S = 600     # 同一事由两次续行至少隔 10 分钟
+_STOP_CONT_MAX_PER_KEY = 2      # 同一事由每会话最多续行 2 次
+_STOP_CONT_HOURLY = 6           # 每会话每小时续行总上限（不同事由轮番出现的兜底）
+_STOP_CONT_TEXT_CAP = 3500      # ZCode 把 stderr 截到 4000 字符，自截留余量
+STOP_CONT_ENV = "RG_STOP_CONTINUE"
+
+
+class _Tagged(list):
+    """reminders 列表（元素是 str，向后兼容 "\n".join(...) 的既有调用），
+    另逐条记 kind——续行分级用。未标记者记 "other"。"""
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.kinds = []
+
+    def append(self, text, kind="other"):
+        super().append(text)
+        self.kinds.append(kind)
+
+
+def resolve_project_dir(start=None):
+    """Stop 钩子的项目目录：从宿主给的目录起向上找含 .regress 的目录。
+
+    与提交门禁同源（journal._find_project_dir）。旧实现直接拿 env 目录拼
+    .regress——会话开在嵌套子仓时（本仓狗粮布局、每日哨兵的工作目录）判
+    「未接入」返回空，Stop 层在本仓自己的会话里从未生成过（评审 H8）。"""
+    try:
+        from journal import _find_project_dir
+        return _find_project_dir(start)
+    except Exception:
+        d = os.path.abspath(start or os.environ.get("ZCODE_PROJECT_DIR")
+                            or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
+        for _ in range(10):
+            if os.path.isdir(os.path.join(d, ".regress")):
+                return d
+            parent = os.path.dirname(d)
+            if parent == d:
+                break
+            d = parent
+        return None
+
+
+def _stop_cont_enabled(project_dir):
+    """开关：env RG_STOP_CONTINUE=off，或项目 config stop_continue.enabled=false。"""
+    if os.environ.get(STOP_CONT_ENV, "").lower() in ("off", "0", "false"):
+        return False
+    try:
+        with open(os.path.join(project_dir, ".regress", "config.json"),
+                  encoding="utf-8") as f:
+            if (json.load(f).get("stop_continue") or {}).get("enabled") is False:
+                return False
+    except (OSError, ValueError):
+        pass  # 无 config / 坏 config = 默认开
+    return True
+
+
+def _continuation_key(project_dir, kinds, idx):
+    """续行事由的幂等键：纠正=高水位游标；失败风暴=失败签名集合的摘要。"""
+    parts = []
+    if any(kinds[i] == "correction" for i in idx):
+        try:
+            from journal import pending_corrections
+            pend = pending_corrections(project_dir)
+            parts.append("correction:" + str((pend[-1] if pend else {}).get("ts") or ""))
+        except Exception:
+            parts.append("correction")
+    if any(kinds[i] == "acute_failure" for i in idx):
+        try:
+            from fail_watch import recent_failures
+            sigs = sorted({str(f.get("sig", "?")) for f in recent_failures(10)})
+            parts.append("acute:" + hashlib.sha1(
+                "\n".join(sigs).encode("utf-8")).hexdigest()[:12])
+        except Exception:
+            parts.append("acute")
+    return "+".join(parts)
+
+
+def _claim_continuation(project_dir, key):
+    """续行配额（副作用幂等键）：同一事由冷却 + 每会话次数封顶，每会话
+    每小时总量封顶。状态落项目 .regress/tmp（随项目走）。
+
+    写不进状态=冷却面失效——此时不续行：dsh 没有宿主侧续行上限，无配额的
+    续行是死循环，宁可少续一次。"""
+    session = (os.environ.get("CLAUDE_SESSION_ID")
+               or os.environ.get("ZCODE_SESSION_ID") or "default")
+    state_dir = os.path.join(project_dir, ".regress", "tmp")
+    path = os.path.join(state_dir, f"regress-guard-stopcont-{session}.json")
+    now = time.time()
+    try:
+        with open(path, encoding="utf-8") as f:
+            st = json.load(f)
+        if not isinstance(st, dict):
+            st = {}
+    except (OSError, ValueError):
+        st = {}
+    keys = st.get("keys") if isinstance(st.get("keys"), dict) else {}
+    try:
+        hist = [t for t in (st.get("hist") or [])
+                if isinstance(t, (int, float)) and now - t < 3600]
+    except TypeError:
+        hist = []
+    e = keys.get(key) if isinstance(keys.get(key), dict) else {}
+    try:
+        last, n = float(e.get("ts") or 0), int(e.get("n") or 0)
+    except (TypeError, ValueError):
+        last, n = 0.0, 0
+    if now - last < _STOP_CONT_COOLDOWN_S or n >= _STOP_CONT_MAX_PER_KEY:
+        return False
+    if len(hist) >= _STOP_CONT_HOURLY:
+        return False
+    keys[key] = {"ts": now, "n": n + 1}
+    try:
+        os.makedirs(state_dir, exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"keys": keys, "hist": hist + [now]}, f)
+        os.replace(tmp, path)
+    except OSError:
+        return False
+    return True
+
+
 def check_context(project_dir):
-    """检查本轮工作状态，返回需要反思的点。"""
+    """检查本轮工作状态，返回需要反思的点（_Tagged：str 列表 + 逐条 kind）。"""
     regress_dir = os.path.join(project_dir, ".regress")
     if not os.path.isdir(regress_dir):
         return None  # 未接入
 
-    reminders = []
+    reminders = _Tagged()
 
     # 0. 轮内失败检测（用户无感层）—— v2 信号融合：3 次失败 ≠ 一定卡死。
     #    两个降级信号（任一命中即从"急性风暴"降为软提示，不烧顾问）：
@@ -265,7 +403,7 @@ def check_context(project_dir):
                     "顾问看不到你的屏幕，摆渡包缺一条它就瞎一条；它不掌握的领域知识"
                     "（本仓库私有上下文、你正在用的工具/版本行为）全部依赖你摆渡。"
                 )
-                reminders.append("\n".join(lines))
+                reminders.append("\n".join(lines), "acute_failure")
                 # 机器层第二意见：客观数据直接送本地顾问，不经主AI筛选（绕开盲区）
                 ferry_body = fail_lines + (("\n" + diff_stat) if diff_stat else "")
                 opinion = _auto_consult(
@@ -277,8 +415,8 @@ def check_context(project_dir):
                         "🧠 自动第二意见（本地顾问已收到机器摆渡包，未经你筛选）：\n"
                         "   【顾问意见·仅供参考·决策权在你】\n" + opinion +
                         "\n   若不可行：mcp__advisor__consult（mode=\"scout\"）带搜索重问；"
-                        "采纳与否必须在回复中标注。"
-                    )
+                        "采纳与否必须在回复中标注。",
+                        "acute_failure")
             else:
                 reasons = []
                 if success_sigs & {f.get("sig", "?") for f in fails}:
@@ -563,7 +701,7 @@ def check_context(project_dir):
                     continue  # 同类 20 分钟冷却，防唠叨
             except (IOError, ValueError):
                 pass
-            reminders.append(msg)
+            reminders.append(msg, kind)
             with open(cool_p, "w", encoding="utf-8") as f:
                 f.write(str(time.time()))
     except Exception:
@@ -579,26 +717,57 @@ def _get_read_counter_path():
 def main():
     ensure_utf8_stdio()  # 批191：cp936 流垫片（emoji/中文输出根治）
     raw = sys.stdin.read() if not sys.stdin.isatty() else ""
-    if not raw:
-        sys.exit(0)
+    try:
+        data = json.loads(raw) if raw.strip() else {}
+        if not isinstance(data, dict):
+            data = {}
+    except json.JSONDecodeError:
+        data = {}
+    # 续行态：ZCode 载荷 stopHookActive；dsh 适配层按 CC 形态给 stop_hook_active
+    stop_active = bool(data.get("stopHookActive") or data.get("stop_hook_active"))
 
-    project_dir = (
-        os.environ.get("ZCODE_PROJECT_DIR")
-        or os.environ.get("CLAUDE_PROJECT_DIR")
-        or os.getcwd()
-    )
+    project_dir = resolve_project_dir()
+    if not project_dir:
+        sys.exit(0)  # 未接入：沿旧语义静默
 
     reminders = check_context(project_dir)
-    if reminders:
-        reflection_prompt = (
-            "【regress-guard 反思检查】在结束本轮回复前，确认：\n"
-            + "\n".join(f"  • {r}" for r in reminders)
-            + "\n\n如果以上有遗漏，先补做再结束。"
-        )
-        print(json.dumps({"additionalContext": reflection_prompt}))
-    # exit 0 = 不阻断，可以继续（最多 3 次继续请求）
+    if not reminders:
+        sys.exit(0)
+
+    kinds = list(getattr(reminders, "kinds", []))
+    must = [i for i, k in enumerate(kinds) if k in CONTINUE_KINDS]
+    if must and not stop_active and _stop_cont_enabled(project_dir):
+        key = _continuation_key(project_dir, kinds, must)
+        if _claim_continuation(project_dir, key):
+            text = (
+                "【regress-guard 轮末续行】本轮不能在这里结束——先处置下面的事项，"
+                "处置完再结束（同一事由本会话最多续行 2 次、间隔 10 分钟）：\n\n"
+                + "\n\n".join(reminders[i] for i in must))
+            try:
+                from journal import journal_append
+                journal_append("stop_continue", start_dir=project_dir,
+                               kinds=",".join(sorted({kinds[i] for i in must})))
+            except Exception:
+                pass  # 化石是增强
+            # 退出码 2 = 请求续行：ZCode 取 stderr 作续行原因，dsh 适配层作 steer 消息
+            print(text[:_STOP_CONT_TEXT_CAP], file=sys.stderr)
+            sys.exit(2)
+
+    reflection_prompt = (
+        "【regress-guard 反思检查】在结束本轮回复前，确认：\n"
+        + "\n".join(f"  • {r}" for r in reminders)
+        + "\n\n如果以上有遗漏，先补做再结束。"
+    )
+    print(json.dumps({"additionalContext": reflection_prompt}))
+    # exit 0 = 不请求续行
     sys.exit(0)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception:
+        # 观测/提醒钩子：崩了干净跳过——续行请求绝不因自身故障变成阻塞
+        sys.exit(0)

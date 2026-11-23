@@ -139,7 +139,10 @@ gate-pass end to end.
   PostToolUse (manifest bridge), UserPromptSubmit (governance context),
   SessionStart (self-heal), Stop (end-of-turn notices). Guard entries carry
   `onError: "deny"` (v2.8.26): a guard that times out or fails to start blocks
-  the tool call instead of letting it through.
+  the tool call instead of letting it through. The Stop hook (v2.8.27) asks
+  the host to continue the turn when user corrections are left unhandled or
+  an acute failure storm is detected (at most twice per cause per session;
+  `.regress/config.json` → `stop_continue.enabled=false` turns it off).
 - **Resident timers (optional, v2.6+ ecosystem)**: PR review (pr-gate, 90 s
   fallback sweep), effect tracking, stuck-watch liveness, proposal sweep —
   systemd **user-level** units, installed only when you explicitly enable the
@@ -161,7 +164,7 @@ MIT. Third-party: none at runtime (stdlib only).
 
 **实况（由 gen_reference.py 生成，勿手改本区）**
 
-- 命令：16 个 · hook 注册：11 个事件条目 · 测试函数：1067 个
+- 命令：16 个 · hook 注册：11 个事件条目 · 测试函数：1079 个
 
 | 命令 | 说明 |
 |---|---|

@@ -89,7 +89,8 @@ ignored），AI 无投票权——门禁数字不自己给自己打分，比厂�
 | **commit 门禁** | hook 自跑测试，exit 2 阻断 | git commit 时 |
 | **F3 追踪** | git diff 对比清单 | /regress-track |
 | **先读后改** | hook 阻断（ratio=2）+ 文件指纹复核 | Edit/Write 时 |
-| **pre-mortem** | Stop hook 注入提醒 | 改≥3 文件时 |
+| **pre-mortem** | Stop hook 生成提醒（提醒级——ZCode 下提醒级文本不进入下一轮，见 WORKFLOW「Stop 续行」节） | 改≥3 文件时 |
+| **轮末续行** | 未处置的用户纠正、急性失败风暴两类检查以退出码 2 请求宿主让模型再跑一轮；同一事由每会话最多 2 次、间隔 10 分钟；`stop_continue.enabled=false` 可关 | 轮末存在未处置纠正或失败风暴时（v2.8.27；dsh 走 steer） |
 | **自愈+升级** | SessionStart hook | ZCode 启动时 |
 | **需求入口检查** | UserPromptSubmit hook | 用户输入时 |
 | **提交观测** | git post-commit 钩子（静默/自禁用/monorepo 感知） | 任何来源的提交，含 IDE/终端 |
@@ -171,7 +172,7 @@ ignored），AI 无投票权——门禁数字不自己给自己打分，比厂�
 
 **实况（由 gen_reference.py 生成，勿手改本区）**
 
-- 命令：16 个 · hook 注册：11 个事件条目 · 测试函数：1067 个
+- 命令：16 个 · hook 注册：11 个事件条目 · 测试函数：1079 个
 
 | 命令 | 说明 |
 |---|---|
