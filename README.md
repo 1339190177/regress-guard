@@ -95,7 +95,12 @@ changes until you `/regress-init`). Once a manifest is active:
   the bypass path.
 - A crashing guard **blocks** rather than silently passes (fail-closed,
   v1.99) — escape hatches: `/regress-bypass <minutes>` or the per-feature
-  config switches in docs/WORKFLOW.md.
+  config switches in docs/WORKFLOW.md. Since v2.8.26 a guard hook that
+  times out or cannot start also blocks (host-level `onError: "deny"` on
+  the commit gate / boundary guard / execution valve). If that ever traps
+  you: edit `~/.zcode/cli/config.json`, set that hook's `onError` back to
+  `allow`, then restore it. Sessions already running keep the hook config
+  they started with; a reinstall takes effect for new sessions.
 
 Note on `RG_*` env switches: hooks registered via `launcher.js` run in a
 **sanitized environment** (v1.69) — `RG_*`/`WECOM_*`/`GIT_*` variables set
@@ -104,7 +109,7 @@ in your shell do **not** reach those hooks by design. Use config switches
 
 Fresh-install smoke test (the machine-runnable stranger funnel):
 `bash scripts/install_dogfood.sh` — installs into a throwaway home, runs
-the four post-install checks, and exercises boundary-block / valve-block /
+the five post-install checks, and exercises boundary-block / valve-block /
 gate-pass end to end.
 
 ## Five-minute start
@@ -132,7 +137,9 @@ gate-pass end to end.
   analytics
 - **Hook surface**: PreToolUse (commit gate / boundary guard / execution valve),
   PostToolUse (manifest bridge), UserPromptSubmit (governance context),
-  SessionStart (self-heal), Stop (end-of-turn notices)
+  SessionStart (self-heal), Stop (end-of-turn notices). Guard entries carry
+  `onError: "deny"` (v2.8.26): a guard that times out or fails to start blocks
+  the tool call instead of letting it through.
 - **Resident timers (optional, v2.6+ ecosystem)**: PR review (pr-gate, 90 s
   fallback sweep), effect tracking, stuck-watch liveness, proposal sweep —
   systemd **user-level** units, installed only when you explicitly enable the
@@ -154,7 +161,7 @@ MIT. Third-party: none at runtime (stdlib only).
 
 **实况（由 gen_reference.py 生成，勿手改本区）**
 
-- 命令：16 个 · hook 注册：11 个事件条目 · 测试函数：1059 个
+- 命令：16 个 · hook 注册：11 个事件条目 · 测试函数：1066 个
 
 | 命令 | 说明 |
 |---|---|

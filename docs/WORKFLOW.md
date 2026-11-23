@@ -729,7 +729,23 @@ config 开关或 `/regress-bypass`。
 等于连 bypass 都救不回来。观测/增强钩子（risk/fail watch、self_heal、桥）崩溃
 则干净跳过（exit 0 + stderr 一行）。已知残余：模块级 import 崩溃（PYTHONPATH
 投毒）先于兜底层——注册命令 `python3 -E` 封 env 面 + health_probe 钩子探针兜
-可见性；5s 超时击杀结构性放行，同样只靠探针可见性。
+可见性。
+
+**宿主层 fail-closed（v2.8.26，批228）**：脚本内的 exit 2 兜不到「钩子进程被
+宿主超时杀掉 / 起不来」——ZCode 运行时只在钩子条目 `onError:"deny"` 且事件为
+PreToolUse 时才把这判为拦，缺省放行。安装轨（`install.py`）与插件轨
+（`hooks/hooks.json`）的提交门禁、边界守卫、执行阀条目均已带 `onError:"deny"`，
+安装后自检第五查对账；先读后改条目不带（质量闸：超时放行的代价是一次盲改，
+硬拦的代价是整个会话不能编辑）。观测/增强类钩子超时仍放行（设计语义）。
+
+- **超时预算**：轻量守卫 30 秒（实测中位 50–60ms、p95 约 115ms）；提交门禁
+  钩子 960 秒，须大于项目 `test_runner.timeout`（Maven/Gradle 缺省 900 秒）。
+  调项目的测试预算时同步核对这一不等式——钩子超时罩不住测试预算时，提交会
+  被硬拦而不是被放行。
+- **生效面**：运行中的会话沿用启动时的钩子配置，重装后新会话生效。
+- **被拦自救**：工具调用报 `PreToolUse hook failed and its onError is "deny"`
+  时，看当日 `~/.zcode/cli/log/` 的 `hook.run.failed` 找原因；临时放行=把
+  `~/.zcode/cli/config.json` 里该条目的 `onError` 改回 `allow`，事后改回。
 
 ### 深查节规约（v1.93.0/121，M/L 档）
 

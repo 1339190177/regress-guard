@@ -99,3 +99,20 @@ def test_uninstall_zero_residue(tmp_path):
         assert token not in blob, f"卸载残留 {token}"
     assert not (zh / "regress-guard-hooks").exists()
     assert not (zh / "regress-guard-docs").exists()
+
+
+def test_install_guards_fail_closed(tmp_path):
+    """批228（评审 P0-1）：装机写出的守卫条目带 onError:deny——与 hooks.json
+    契约同款（安装轨与插件轨两处注册面不再漂移，评审 P2-7）；提交门禁
+    timeoutMs 960000，轻量守卫超时≥30s。二跑注册面不变由幂等用例覆盖。"""
+    from test_hooks_contract import GUARD_KEYS, pretooluse_guard_hooks
+    zh = _sandbox(tmp_path)
+    _install(zh)
+    guards = pretooluse_guard_hooks(_events(zh))
+    assert set(guards) == GUARD_KEYS, f"守卫条目集合异常: {sorted(guards)}"
+    for key, h in guards.items():
+        assert h.get("onError") == "deny", f"{key} 缺 onError:deny"
+    assert guards["launcher@Bash"]["timeoutMs"] == 960000
+    assert guards["boundary_guard@Bash"]["timeout"] >= 30
+    assert guards["boundary_guard@Edit|Write|ApplyPatch"]["timeout"] >= 30
+    assert guards["execution_valve@Bash"]["timeout"] >= 30

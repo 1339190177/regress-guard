@@ -5,7 +5,6 @@ UnicodeDecodeError（不在各读点的 except (IOError, OSError) 兜内）→
 plan_approve 先写清单后读 journal → 清单已转 in-progress 而事件未落
 → 重跑报「无需批准」=批准记录永久缺失（崩锁）。
 """
-import json
 import os
 import subprocess
 import sys

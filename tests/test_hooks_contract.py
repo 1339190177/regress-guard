@@ -153,3 +153,66 @@ def test_command_synced_in_selfheal_and_uninstall():
     for c in cmds:
         assert c in sh, f"self_heal REQUIRED_COMMANDS 漏 {c}（自愈不恢复=死文件）"
         assert c in un, f"uninstall 漏删 {c}（卸载残留）"
+
+
+# ─── 批228（评审 P0-1）：守卫 fail-closed 到宿主层 ──────────────
+
+def _hook_tokens(h):
+    """钩子的命令词序列（command + args，去引号）——process 型与 command 型同形。"""
+    return (str(h.get("command", "")) + " " + " ".join(
+        map(str, h.get("args", [])))).replace('"', " ").split()
+
+
+def pretooluse_guard_hooks(events):
+    """PreToolUse 条目里的守卫钩子：键=脚本@matcher（提交门禁是裸 launcher，
+    记作 launcher）。只认安全守卫——带脚本参数的 launcher 条目里，先读后改
+    是质量闸不算；契约测试、沙箱装机测试与安装后自检第五查同此口径。"""
+    out = {}
+    for e in events.get("PreToolUse", []):
+        for h in e.get("hooks", []):
+            toks = _hook_tokens(h)
+            if not toks:
+                continue
+            hit = [n for n in ("boundary_guard.py", "execution_valve.py")
+                   if any(t.endswith(n) for t in toks)]
+            if hit:
+                out[f"{hit[0][:-3]}@{e.get('matcher')}"] = h
+            elif toks[-1].endswith("launcher.js"):
+                out[f"launcher@{e.get('matcher')}"] = h
+    return out
+
+
+GUARD_KEYS = {"launcher@Bash", "boundary_guard@Bash",
+              "boundary_guard@Edit|Write|ApplyPatch", "execution_valve@Bash"}
+
+
+def _timeout_seconds(h):
+    """钩子超时折秒（timeoutMs 优先；command 型 timeout 本就是秒）。"""
+    if h.get("timeoutMs") is not None:
+        return h["timeoutMs"] / 1000.0
+    return float(h.get("timeout") or 0)
+
+
+def test_pretooluse_guards_fail_closed():
+    """hooks.json：提交门禁、边界守卫×2、执行阀条目 onError=="deny"。
+
+    ZCode 运行时只在 onError=="deny" 且事件为 PreToolUse 时把钩子超时/被杀
+    判为拦，缺省放行（resolveDenyOnErrorReason）——字段缺失=放行面回归。
+    先读后改的 PreToolUse 条目不在内：质量闸不是安全闸，超时放行的代价是
+    一次盲改，硬拦的代价是整个会话不能编辑。"""
+    guards = pretooluse_guard_hooks(_events())
+    assert set(guards) == GUARD_KEYS, f"守卫条目集合异常: {sorted(guards)}"
+    for key, h in guards.items():
+        assert h.get("onError") == "deny", f"{key} 缺 onError:deny（钩子被杀即放行）"
+
+
+def test_guard_timeouts_leave_headroom():
+    """超时预算：轻量守卫≥30s（实测 p95 约 115ms；onError:deny 下超时即拦，
+    预算宁宽）；提交门禁钩子须罩得住 Maven/Gradle 的默认测试预算 900s。"""
+    guards = pretooluse_guard_hooks(_events())
+    for key, h in guards.items():
+        s = _timeout_seconds(h)
+        if key.startswith("launcher@"):
+            assert s >= 900, f"提交门禁钩子超时 {s}s 罩不住 JVM 默认测试预算 900s"
+        else:
+            assert s >= 30, f"{key} 超时 {s}s 低于 30s 下限"

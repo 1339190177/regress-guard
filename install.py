@@ -46,6 +46,18 @@ ENTRY_SCRIPTS = [
 ]
 # self_heal 特例：摊平布局放 lib/（历史契约，self_heal 自身驻 lib/）
 
+# 批228（评审 P0-1）：守卫 fail-closed 到宿主层。ZCode 运行时只在钩子条目
+# onError=="deny" 且事件为 PreToolUse 时，才把「钩子超时/被杀/起不来」判为拦；
+# 缺省放行（resolveDenyOnErrorReason）。脚本内的 exit 2 只兜「进程活着但判不出」。
+# 只加在安全守卫（提交门禁/边界守卫/执行阀）；先读后改是质量闸，超时放行的
+# 代价是一次盲改，硬拦的代价是整个会话不能编辑。
+# 轻量守卫超时：5s→30s（实测中位 50–60ms、p95 约 115ms；onError:deny 下超时
+# 即拦，预算宁宽）
+GUARD_TIMEOUT_S = 30
+# 提交门禁钩子超时：须罩得住项目的测试预算（Maven/Gradle 缺省 900s），否则这类
+# 项目的提交会从「静默放行」变成「一律被拦」；实际等待由 test_runner.timeout 封顶
+GATE_HOOK_TIMEOUT_MS = 960000
+
 
 def info(msg: str) -> None:
     print("✅ " + msg)
@@ -165,7 +177,8 @@ def register_hooks() -> None:
         "type": "process",
         "command": "node",
         "args": [os.path.join(HOOK_HOME, "launcher.js")],
-        "timeoutMs": 180000,
+        "timeoutMs": GATE_HOOK_TIMEOUT_MS,
+        "onError": "deny",  # 批228：门禁被杀=提交不过门，不许默认放行
         "statusMessage": "regress-guard: 运行测试验证...",
     }
     pretool = _drop(events.get("PreToolUse", []), "launcher.js")
@@ -271,7 +284,8 @@ def register_hooks() -> None:
     boundary_entry = {
         "type": "command",
         "command": _launcher_cmd(HOOK_HOME, "boundary_guard.py"),
-        "timeout": 5,
+        "timeout": GUARD_TIMEOUT_S,
+        "onError": "deny",  # 批228：守卫起不来/超时=拦（判不出状态不放行）
         "statusMessage": "regress-guard: 边界检查...",
     }
     boundary_bash = dict(boundary_entry, statusMessage="regress-guard: 边界检查(Bash)...")
@@ -296,7 +310,8 @@ def register_hooks() -> None:
     valve_entry = {
         "type": "command",
         "command": _launcher_cmd(HOOK_HOME, "execution_valve.py"),
-        "timeout": 5,
+        "timeout": GUARD_TIMEOUT_S,
+        "onError": "deny",  # 批228：同边界守卫——执行阀判不出状态不放行
         "statusMessage": "regress-guard: 执行阀检查...",
     }
     for e in events["PreToolUse"]:
@@ -428,11 +443,14 @@ def post_check() -> None:
     """v1.76 安装后自检：红即大声失败（装坏当场知）。
 
     批191 顺手修正：install.sh 时代硬编码 ${HOME}/.zcode/...，沙箱覆写
-    REGRESS_ZCODE_HOME 时自检查的是真机路径——现统一走 HOOK_HOME。"""
+    REGRESS_ZCODE_HOME 时自检查的是真机路径——现统一走 HOOK_HOME。
+    批228 补同一处漏网的第三参：config.json 也须走 CONFIG_FILE——此前沙箱
+    装机的自检一直在读真机 config（第四查恰好恒绿所以没暴露，第五查一读
+    真机旧形态的注册面就红）。"""
     print()
     r = subprocess.run(
         [sys.executable, os.path.join(PLUGIN_ROOT, "scripts", "post_install_check.py"),
-         PLUGIN_ROOT, HOOK_HOME],
+         PLUGIN_ROOT, HOOK_HOME, CONFIG_FILE],
         env={**os.environ, "PYTHONIOENCODING": "utf-8"})
     if r.returncode != 0:
         print()
@@ -474,6 +492,7 @@ def main() -> None:
     print("      公理三 考古地层（journal/events.jsonl，失败/风险/纠正化石随 git 入库）")
     print("      公理四 执行阀（不可逆命令需显式令牌 REGRESS_CONFIRM=YES）")
     print("  • 开发边界守卫（越界编辑事前拦截，track 回写即扩界——6B→1B 的关键机制）")
+    print("  • 守卫 fail-closed（钩子超时/起不来时拦而不放，onError:deny；新会话起生效）")
     print("  • AGENTS.md 回归契约")
     print()
     print("现在在任意项目中对 AI 说：")

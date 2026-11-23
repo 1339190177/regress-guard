@@ -19,7 +19,7 @@ INSTALL = os.path.join(ROOT, "install.sh")
 @pytest.mark.skipif(os.environ.get("REGRESS_DOGFOOD") != "1",
                     reason="狗粮全链 ~60s——哨兵轮显式跑（REGRESS_DOGFOOD=1 开）")
 def test_dogfood_full_chain_green():
-    """fresh HOME 安装→四查→边界拦→阀拦→门禁过，exit 0+摩擦清单。"""
+    """fresh HOME 安装→五查→边界拦→阀拦→门禁过，exit 0+摩擦清单。"""
     r = subprocess.run(["bash", DOGFOOD], capture_output=True, text=True, encoding="utf-8", errors="replace",
                        timeout=300)
     assert r.returncode == 0, r.stdout[-800:] + r.stderr[-400:]

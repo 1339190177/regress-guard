@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""安装后自检（v1.76 起；批135 增④）：四查一屏——公网用户装完即知好坏。
+"""安装后自检（v1.76 起；批135 增④；批228 增⑤）：五查一屏——公网用户装完即知好坏。
 
 ①语法面：已装目录全部 *.py py_compile 零错（半拷贝/截断文件当场现形）
 ②注册面：hooks.json 引用的每个脚本文件在已装目录存在（注册了却缺文件=首次
@@ -7,6 +7,8 @@
 ③版本面：.source 戳 source_version 与源仓 plugin.json 一致（装旧不知旧）
 ④注册重复面：config.json Stop 事件只许一组 regress 条目（独立 stop_notify
   残留=每次 Stop 双发；批135 install.sh 幂等过滤修复的装完即验）
+⑤失败策略面：config.json 的守卫条目（提交门禁/边界守卫/执行阀）须带
+  onError:"deny"——缺了它，钩子超时或被杀时宿主默认放行（注册面回退装完即知）
 任一红 → exit 1 + 修复指引——装坏要大声失败（顾问"勿砍"项）。
 
 用法：post_install_check.py [源仓根] [已装目录] [config.json]
@@ -147,15 +149,51 @@ def main(src_root=None, installed=None, config_json=None):
     else:
         print("✅ 注册重复面：Stop 事件无重复 regress 条目")
 
+    # ⑤ 失败策略面（批228，评审 P0-1）：守卫条目须 onError:"deny"。ZCode 运行时
+    #    只在 onError=="deny" 且事件为 PreToolUse 时把钩子超时/被杀判为拦，缺省
+    #    放行；脚本内的 exit 2 兜不到「进程被宿主杀掉」这一段。守卫=经 launcher
+    #    的提交门禁（裸 launcher）、边界守卫、执行阀；先读后改是质量闸，不在此查。
+    try:
+        _pt = json.load(open(config_json, encoding="utf-8")
+                        ).get("hooks", {}).get("events", {}).get("PreToolUse", []) or []
+        _guards = []
+        for _e in _pt:
+            for _h in _e.get("hooks", []):
+                _toks = (str(_h.get("command", "")) + " " + " ".join(
+                    map(str, _h.get("args", [])))).replace('"', " ").split()
+                if not _toks:
+                    continue
+                if (_toks[-1].endswith("launcher.js")
+                        or any(t.endswith(("boundary_guard.py", "execution_valve.py"))
+                               for t in _toks)):
+                    _guards.append((_toks[-1], _h))
+        _lax = [name for name, _h in _guards if _h.get("onError") != "deny"]
+        if not _guards:
+            print("⚠️ 失败策略面：config.json 无守卫条目（非本插件安装形态）——软提示不计红")
+        elif _lax:
+            fails.append("失败策略面")
+            print(f"❌ 失败策略面：{len(_lax)} 个守卫条目缺 onError:\"deny\""
+                  "（钩子超时/被杀时宿主默认放行）：")
+            for name in _lax[:5]:
+                print(f"   · {name}")
+        else:
+            print(f"✅ 失败策略面：{len(_guards)} 个守卫条目均 onError:\"deny\"")
+    except Exception:
+        print("⚠️ 失败策略面：config.json 不可读（非本插件安装形态）——软提示不计红")
+
     if fails:
         print(f"\n自检未过（{'/'.join(fails)}）——请重跑 bash "
               f"{os.path.join(src_root, 'install.sh')}；仍红则 "
               f"bash {os.path.join(src_root, 'uninstall.sh')} 后重装", file=sys.stderr)
         return 1
-    print("自检四查全绿（语法/注册/版本/注册重复）")
+    print("自检五查全绿（语法/注册/版本/注册重复/失败策略）")
     return 0
 
 
 if __name__ == "__main__":
+    # 批228：第三参（config.json）此前从未被传入——docstring 写了、main() 收了，
+    # 入口却只转发前两个，④⑤ 两查一直在读真机默认路径（沙箱装机自检名义上
+    # 「不碰真机」，实际碰了；第四查恰好恒绿所以没暴露）。
     sys.exit(main(sys.argv[1] if len(sys.argv) > 1 else None,
-                  sys.argv[2] if len(sys.argv) > 2 else None))
+                  sys.argv[2] if len(sys.argv) > 2 else None,
+                  sys.argv[3] if len(sys.argv) > 3 else None))

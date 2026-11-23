@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # install_dogfood — 陌生用户首装 30 分钟路径的机器可跑子集（批138）。
 #
-# 全链：fresh ZCODE_HOME（真安装零污染本机）→ 四查 → 夹具项目 →
+# 全链：fresh ZCODE_HOME（真安装零污染本机）→ 五查 → 夹具项目 →
 # 已装钩子三面（边界拦/执行阀拦/launcher 门禁过）→ 摩擦清单。
 # AI 驱动的 /regress-init 不可自动化——夹具清单代位（planning+approved 形态）。
 #
@@ -21,11 +21,11 @@ note "── 1/6 fresh HOME 安装（REGRESS_ZCODE_HOME=${REGRESS_ZCODE_HOME}）
 bash "${SRC}/install.sh" > "${TMP}/install.out" 2>&1 || die "安装失败（见 ${TMP}/install.out）"
 note "   安装输出 $(wc -l < "${TMP}/install.out") 行"
 
-note "── 2/6 四查自检"
+note "── 2/6 五查自检"
 python3 "${SRC}/scripts/post_install_check.py" "${SRC}" \
     "${REGRESS_ZCODE_HOME}/regress-guard-hooks" \
     "${REGRESS_ZCODE_HOME}/cli/config.json" > "${TMP}/check.out" 2>&1 \
-    || die "四查未过（见 ${TMP}/check.out）"
+    || die "五查未过（见 ${TMP}/check.out）"
 note "   $(tail -1 "${TMP}/check.out")"
 
 note "── 3/6 夹具项目（approved 清单声明全部 staged 文件——F3 逐文件单列纪律）"
@@ -66,6 +66,7 @@ run_hook() {  # run_hook <script> <stdin-json> [argv...]
     local script="$1" payload="$2"; shift 2
     printf '%s' "${payload}" | \
         env -u CLAUDE_SESSION_ID -u ZCODE_SESSION_ID \
+            -u ZCODE_PROJECT_DIR -u CLAUDE_PROJECT_DIR \
             CLAUDE_PROJECT_DIR="${PROJ}" \
             "$(command -v python3)" -E "${HOOKS}/${script}" "$@"
 }
@@ -87,8 +88,12 @@ note "   ✓ exit 2"
 note "── 6/6 提交门禁：分立提交（launcher 全链：真跑夹具测试）"
 CODE=$(printf '%s' '{"tool_name":"Bash","tool_input":{"command":"git commit -m fixture（R1）"}}' \
     | env -u CLAUDE_SESSION_ID -u ZCODE_SESSION_ID \
+        -u ZCODE_PROJECT_DIR -u CLAUDE_PROJECT_DIR \
         CLAUDE_PROJECT_DIR="${PROJ}" \
         node "${HOOKS}/launcher.js" >/dev/null 2>&1; echo $?)
+# 批228：两处钩子调用一并 -u ZCODE_PROJECT_DIR——宿主会话若带着它（ZCode 的 Bash
+# 工具进程常带，且门禁按 ZCODE_ 优先定位项目），夹具提交会被宿主工作区的活跃
+# 清单边界拦下=在有活跃清单的工作区里跑本脚本必假红（2026-11-23 实证）。
 [ "${CODE}" = "0" ] || die "合法提交未过门禁（exit=${CODE}，launcher/门禁日志 ${TMP}）"
 note "   ✓ exit 0（门禁跑夹具测试后放行）"
 

@@ -96,6 +96,7 @@ ignored），AI 无投票权——门禁数字不自己给自己打分，比厂�
 | **覆盖率信号** | jest --coverage 自动采集 | 每次门禁测试 |
 | **经验注入** | 启动时摘要注入（防重复门） | 项目规律变化时 |
 | **执行阀** | PreToolUse(Bash) 令牌制 | 不可逆命令时 |
+| **守卫 fail-closed（宿主层）** | 提交门禁 / 边界守卫 / 执行阀的钩子条目带 `onError:"deny"`；安装后自检第五查对账 | 钩子超时或起不来时——拦而不放；新会话起生效 |
 | **开发边界守卫** | PreToolUse(Edit/Write) 事前拦截越界编辑；track 回写即扩界 | 活跃清单存在时 |
 | **计划审批落产物** | planning 清单边界内拦编辑；plan_approve.py 转写 approved.{at,note} + base_head 漂移检查；人类可直接填 approved.at（产物直通） | /regress-plan 步骤 5 |
 | **现场重建** | /regress-resume 从 .regress/ 产物层单侧重建工作现场（不依赖对话） | 断点续作时 |
@@ -170,7 +171,7 @@ ignored），AI 无投票权——门禁数字不自己给自己打分，比厂�
 
 **实况（由 gen_reference.py 生成，勿手改本区）**
 
-- 命令：16 个 · hook 注册：11 个事件条目 · 测试函数：1059 个
+- 命令：16 个 · hook 注册：11 个事件条目 · 测试函数：1066 个
 
 | 命令 | 说明 |
 |---|---|
@@ -202,7 +203,9 @@ ignored），AI 无投票权——门禁数字不自己给自己打分，比厂�
 - **网络**：默认零外发。可选拦截通知（企业微信自建应用）——凭据须人工授信且 API 域
   钉官方域；无 MCP、无遥测上传、无第三方分析
 - **Hook 面**：PreToolUse（提交门禁/边界守卫/执行阀）、PostToolUse（清单回写桥）、
-  UserPromptSubmit（治理上下文）、SessionStart（自愈）、Stop（轮末警示）
+  UserPromptSubmit（治理上下文）、SessionStart（自愈）、Stop（轮末警示）；
+  守卫类条目带 `onError:"deny"`（v2.8.26）——钩子超时或起不来时拦而不放，
+  运行中的会话沿用启动时的配置，重装后新会话生效
 - **常驻定时器（可选组件，v2.6+ 生态）**：PR 评审（pr-gate，90 秒兜底扫描）、
   效果跟踪（effect_track）、服务活性（stuck-watch）、提案扫描（proposal-sweep）
   四个 systemd **用户级**单元——仅在你显式启用对应生态（PR 评审/效果跟踪）时

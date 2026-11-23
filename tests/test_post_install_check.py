@@ -38,7 +38,7 @@ def test_good_tree_passes(tmp_path, capsys):
     src, ins = _good_tree(tmp_path)
     assert m.main(src, ins, str(tmp_path / "no-config.json")) == 0
     out = capsys.readouterr().out
-    assert "四查全绿" in out and "guard.py" not in out
+    assert "五查全绿" in out and "guard.py" not in out
 
 
 def test_missing_script_fails(tmp_path, capsys):
@@ -98,7 +98,7 @@ def test_relocated_script_in_lib_passes(tmp_path, capsys):
     os.makedirs(os.path.join(ins, "lib"))
     os.rename(os.path.join(ins, "guard.py"), os.path.join(ins, "lib", "guard.py"))
     assert m.main(src, ins, str(tmp_path / "no-config.json")) == 0
-    assert "四查全绿" in capsys.readouterr().out
+    assert "五查全绿" in capsys.readouterr().out
 
 
 def test_stop_duplicate_fails(tmp_path, capsys):
@@ -116,3 +116,72 @@ def test_stop_duplicate_fails(tmp_path, capsys):
     ]}}}), encoding="utf-8")
     assert m.main(src, ins, str(cfg)) == 1
     assert "注册重复面" in capsys.readouterr().out
+
+
+def _guards_config(tmp_path, valve_on_error=True):
+    """含四个守卫条目的 config（提交门禁是裸 launcher 的 process 型）。"""
+    cfg = tmp_path / "config.json"
+    valve = {"type": "command", "timeout": 30,
+             "command": "node \"/x/regress-guard-hooks/launcher.js\" execution_valve.py"}
+    if valve_on_error:
+        valve["onError"] = "deny"
+    cfg.write_text(json.dumps({"hooks": {"events": {"PreToolUse": [
+        {"matcher": "Bash", "hooks": [
+            {"type": "process", "command": "node",
+             "args": ["/x/regress-guard-hooks/launcher.js"],
+             "timeoutMs": 960000, "onError": "deny"},
+            {"type": "command", "timeout": 30, "onError": "deny",
+             "command": "node \"/x/regress-guard-hooks/launcher.js\" boundary_guard.py"},
+            valve,
+            # 先读后改类不在此查（质量闸）：同走 launcher 但不带 onError
+            {"type": "command", "timeout": 5,
+             "command": "node \"/x/regress-guard-hooks/launcher.js\" read_before_edit_guard.py pre"},
+        ]},
+    ]}}}), encoding="utf-8")
+    return cfg
+
+
+def test_fail_closed_missing_fails(tmp_path, capsys):
+    """批228（评审 P0-1）⑤：守卫条目缺 onError:deny → 红，点名是哪一条。
+    注册面回退（手改 config / 旧版安装器重跑）装完即知，不必等钩子被杀。"""
+    m = _load()
+    src, ins = _good_tree(tmp_path)
+    cfg = _guards_config(tmp_path, valve_on_error=False)
+    assert m.main(src, ins, str(cfg)) == 1
+    out = capsys.readouterr().out
+    assert "失败策略面" in out and "execution_valve" in out
+
+
+def test_fail_closed_present_passes(tmp_path, capsys):
+    """⑤：四个守卫条目齐全 → 绿；先读后改条目不带 onError 不误报。"""
+    m = _load()
+    src, ins = _good_tree(tmp_path)
+    cfg = _guards_config(tmp_path)
+    assert m.main(src, ins, str(cfg)) == 0
+    assert "失败策略面" in capsys.readouterr().out
+
+
+def test_fail_closed_skipped_without_guards(tmp_path, capsys):
+    """⑤：config 里没有守卫条目（非本插件安装形态）→ 软提示不计红。"""
+    m = _load()
+    src, ins = _good_tree(tmp_path)
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps({"hooks": {"events": {"Stop": [
+        {"hooks": [{"type": "command", "command": "echo hi"}]}]}}}), encoding="utf-8")
+    assert m.main(src, ins, str(cfg)) == 0
+    assert "失败策略面" in capsys.readouterr().out
+
+
+def test_cli_forwards_config_argument(tmp_path):
+    """批228：命令行第三参 config.json 必须被转发。入口曾只转发前两个参数，
+    ④⑤ 两查一直读真机默认路径——沙箱装机自检名义上「不碰真机」，实际碰了
+    （第四查恰好恒绿所以从未暴露）。以子进程真跑入口钉住。"""
+    import subprocess
+    import sys
+    src, ins = _good_tree(tmp_path)
+    cfg = _guards_config(tmp_path, valve_on_error=False)  # 沙箱 config：守卫缺 onError
+    r = subprocess.run([sys.executable, CHECK, src, ins, str(cfg)],
+                       capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", timeout=60)
+    assert r.returncode == 1, r.stdout[-400:]
+    assert "失败策略面" in r.stdout and "execution_valve" in r.stdout
