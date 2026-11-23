@@ -453,6 +453,48 @@ ui-ux-pro-max。
 | 钩子入口 env 白名单（v1.69） | launcher.js 构造洁净子进程环境：白名单只透传系统基础（PATH/HOME/LANG/TZ/TMPDIR）+代理+宿主契约五变量（SESSION/PROJECT_DIR/ZCODE_HOME/PLUGIN_ROOT）——`RG_*`/`WECOM_*`/`GIT_*` 注入在入口层失效（宿主 env 的信任/git 读数干扰整族封死；直接 CLI 调用不受影响，其信任面由 v1.68 表制管） |
 | wecom 凭据字段门+基域钉住（v1.70） | 项目级 `wecom.corpid/secret/api_base_allowlist` 覆盖须项目受信，否则回退机器级+提示（克隆仓库携假凭据把通知发往自己企微的洞；`agentid/touser/事件开关`不受限=绑机器凭据的合法覆盖）；`WECOM_API_BASE` 仅许本机桩（测试）或机器配置 allowlist，恶域钉回官方域——凭据 POST 外泄面 |
 
+## 测试运行器：显式声明与自动探测（v2.8.28，批231）
+
+门禁「自己跑测试」的前提是认得出这个项目的测试。认不出时的旧表现：拦截
+消息把「手动置 done」列为出路——真实项目据此把「先置 done 再提交」写成了
+正式流程（工作区根 done 693 份仅 7 份门禁盖章、放行 595 次真跑测试 0 次）。
+现行三层：
+
+1. **显式声明（最优先，确定性）**：项目 `.regress/config.json`
+
+   ```json
+   "test_runner": {"cmd": "pnpm test", "cwd": "device-access-platform"}
+   ```
+
+   `cmd` 经 shell 执行；`cwd` 相对项目根（`.regress` 所在目录），可省。
+   runner 记作 `custom`，缺省预算 900 秒（`test_runner.timeout` 可调，须小于
+   门禁钩子超时）。命令输出含 node:test 汇总行时取计数；否则只按退出码判，
+   事件里标 `exit-only`——0/0 放行仍是放行，但看得见它没解析出用例级结果。
+2. **自动探测（兜底）**：项目根 → 一层子目录里的候选子项目。认
+   jest / vitest（依赖）、`test` 脚本（npm-test）、pytest、maven、gradle、go；
+   候选子项目按测试现场的强度择优，并列才按目录序：有 `tests/` 目录 >
+   顶层有测试文件（Python 测试文件名、`*.test.*` / `*.spec.*`）> 仅对
+   npm-test 做有界下钻才发现的（colocated 测试散在子目录；深度 6、条目
+   6000，跳过 node_modules 等依赖与产物目录）。jest / vitest / pytest 等
+   维持旧的保守规则、不下钻；旧规则认得出的现场恒胜过靠下钻才发现的——
+   旧规则本有归属的工作区行为不变。自动探测仍是兜底：多子包工作区只落到
+   其中一个，全覆盖靠显式 `cmd`。
+3. **计数口径（node:test）**：TAP（`# tests N`）与 spec（`ℹ tests N`）两种
+   reporter 都认，汇总行可带 pnpm 递归跑各包时的前缀（`包名 test: # pass 67`）；
+   `pnpm test` 串联多段 `node --test` 时逐段求和；`todo` 计入
+   skipped（跑了但不算验证）；退出码非零一律判失败（测试之后的步骤挂了）。
+
+**门禁是否在验东西**：`history.py .regress stamp`（`/regress-stats` 首行）给
+两个口径——done 里门禁盖章的占比、放行里真跑测试的占比（live 与归档全窗口）。
+
+**探测试跑的代价**：自动探测认出的子项目如果是重型的（装依赖、构建），每次
+提交都付这笔时间——探测只认「有 test 脚本」，量不了它多重。嫌慢就显式声明
+一条快的，或调 `test_runner.timeout`。
+
+**探测变宽的行为变化**：此前因「无运行器」被拦、靠置 done 过日子的项目，
+现在可能在提交时真跑起测试并失败——把静默放行变成真拦，正确，但不是门禁
+坏了；出路见拦截消息（显式声明 / quick 模式）。
+
 ## 增量测试档（v1.105.0 批156：快反馈位非验证完备位）
 
 门禁跑测试恒全量的快节奏代价（首次提交改一文件也跑全套）在此档缓解——

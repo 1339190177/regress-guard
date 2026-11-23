@@ -8,9 +8,15 @@ allowed-tools: Read, Bash
 一屏读完治理实况。**只读**——本命令不改任何状态，全部数据来自既有产物。
 观测期仪表盘（病例：v1.26.1 审计时手工统计部署差异，本命令是那次需求现场的工具化）。
 
-## 执行（六个既有 CLI，零新采集）
+## 执行（既有 CLI，零新采集）
 
 ```bash
+# 0. 门禁盖章率（批231，首行）：done 里多少是门禁跑过测试后盖的章、放行里
+#    多少真跑过测试——自称 done 在这一行一眼可见（真实项目标本：工作区根
+#    done 693 份仅 7 份门禁盖章、放行 595 次真跑 0 次）。低=门禁在这个项目
+#    没在验东西：看「未跑测试」的分桶定下一步
+python3 "<插件路径>/hooks/scripts/lib/history.py" .regress stamp
+
 # 1. 提交观测：通过/绕门禁/覆盖率/技术债
 python3 "<插件路径>/hooks/scripts/lib/history.py" .regress summary
 
@@ -66,10 +72,15 @@ python3 "<插件路径>/hooks/scripts/lib/history.py" .regress heatmap
   事实卡：<n_facts> 条机器事实 / 最老 <age> 天 / 🍂 <n_stale> 条未刷新
   钩子：健康 | ⚠️ <看门狗告警>
   僵尸：<无 | ⏰ 清单×n>
+  盖章：门禁盖章 <h>/<done>（<pct>%）｜放行真跑测试 <r>/<n>（<pct>%）｜自称 <self>｜未跑 <unverified>
 ```
 
 ## 解读要点
 
+- **盖章率低** → 门禁在这个项目没在验东西。看「未跑测试」的分桶定下一步：
+  `no_active_manifest`=提交时没有活跃清单（提交前没走 plan/quick）；
+  `quick_no_runner_exempt` 或曾被 no_test_runner 拦=探测不到运行器——接
+  `test_runner.cmd`（显式声明测试命令）
 - **绕行率持续高** → 门禁采用率问题（IDE/终端直提），不是测试问题——先解决提交习惯
 - **债不还** → 赦免权闭环失效的前兆（PHILOSOPHY §11）
 - **规律只涨不落** → 该跑 learn 并修剪降级候选（熵增警戒）

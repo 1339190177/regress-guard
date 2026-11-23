@@ -733,3 +733,58 @@ def test_incremental_opportunities_dedup(regress_dir):
     record(regress_dir, "commit_passed", "R5", incremental=True)
     record(regress_dir, "commit_passed", "R5", incremental=True)
     assert incremental_opportunities(regress_dir) == 3
+
+
+# ─── 批231（评审 P0-5）：门禁盖章率 ─────────────────────────
+
+def test_stamp_rate_two_denominators(regress_dir):
+    """门禁盖章率两个口径——让自称 done 一眼可见。
+
+    清单面：done 里由门禁盖章（test_verified_by: hook）的占比，其余按自称
+    来源分桶；事件面：放行里真跑过测试（runner 非 none）的占比，未跑的按
+    note 分桶。live 与归档一起算——live 满 500 条即归档，只看 live 等于只看
+    最近一天（标本：真实项目根层 done 697 份仅 7 份门禁盖章、放行 594 次
+    runner 全 none）。只聚合不判断。"""
+    import os
+    from history import stamp_rate
+    mdir = os.path.join(regress_dir, "manifests")
+    os.mkdir(mdir)
+
+    def mf(name, status, verified_by=None):
+        body = f"---\nid: {name}\nstatus: {status}\n"
+        if verified_by:
+            body += f"test_verified_by: {verified_by}\n"
+        body += "---\n# 正文\n"
+        with open(os.path.join(mdir, f"{name}.md"), "w", encoding="utf-8") as f:
+            f.write(body)
+
+    mf("A", "done", "hook")
+    mf("B", "done")                       # 自称（无戳）
+    mf("C", "done", "worker")             # 自称（来源：worker）
+    mf("F", "done", "manual（全套件本会话实跑）")   # 自由文本也按前缀归桶
+    mf("G", "done", "pytest-full+live-smoke")       # 其余自述
+    mf("D", "in-progress", "hook")        # 非终态不计
+    mf("E", "cancelled")
+    record(regress_dir, "commit_passed", "R1", runner="pytest", passed=5, total=5)
+    record(regress_dir, "commit_passed", "", runner="none", note="no_active_manifest")
+    record(regress_dir, "commit_blocked", "R1", reason="test_failed")
+    # 归档里还有一条真跑的放行：合并计
+    with open(os.path.join(regress_dir, "history-archive.jsonl"), "w",
+              encoding="utf-8") as f:
+        f.write(json.dumps({"event": "commit_passed", "runner": "npm-test",
+                            "passed": 2, "total": 3}) + "\n")
+    s = stamp_rate(regress_dir)
+    assert (s["done"], s["hook"], s["self"]) == (5, 1, 4)
+    assert s["self_by"] == {"worker": 1, "无戳": 1, "manual": 1, "其他自述": 1}
+    assert round(s["manifest_rate"], 2) == 0.2
+    assert (s["passed"], s["passed_ran"], s["passed_unverified"]) == (3, 2, 1)
+    assert s["unverified_by"] == {"no_active_manifest": 1}
+    assert round(s["event_rate"], 2) == 0.67
+
+
+def test_stamp_rate_empty_project(regress_dir):
+    """零 done、零放行：比率为 None（分母空不伪造 0%），计数为 0。"""
+    from history import stamp_rate
+    s = stamp_rate(regress_dir)
+    assert s["done"] == 0 and s["passed"] == 0
+    assert s["manifest_rate"] is None and s["event_rate"] is None

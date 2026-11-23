@@ -128,7 +128,8 @@ gate-pass end to end.
 - **File writes**: `.regress/` inside projects (manifests/history/ledgers) and
   `~/.zcode/regress-guard-hooks` (installed copy)
 - **Command execution**: exactly two classes — the gate invoking the project's
-  own test runner (pytest/jest/maven/gradle/go, auto-detected), and notification
+  own test runner (pytest/jest/maven/gradle/go auto-detected, or the command the
+  project declares in `.regress/config.json` → `test_runner.cmd`), and notification
   channel commands (**only for human-granted projects**; untrusted configs fall
   back to machine level, closing the cloned-repo injection surface)
 - **Network**: zero egress by default. Optional interception notifications via
@@ -164,7 +165,7 @@ MIT. Third-party: none at runtime (stdlib only).
 
 **实况（由 gen_reference.py 生成，勿手改本区）**
 
-- 命令：16 个 · hook 注册：11 个事件条目 · 测试函数：1079 个
+- 命令：16 个 · hook 注册：11 个事件条目 · 测试函数：1098 个
 
 | 命令 | 说明 |
 |---|---|

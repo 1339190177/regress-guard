@@ -537,12 +537,15 @@ def test_parallel_e2e_junitxml_counts(tmp_path):
 # ─── 批215（公网 issue#4 次生）：分档超时 + 粗粒度失败诚实化 ───
 
 def test_timeout_tiered_defaults(tmp_path):
-    """maven/gradle 缺省 900s（Spring Boot 全量常态 5-15 分钟），其余 120s 不变。"""
+    """maven/gradle 缺省 900s（Spring Boot 全量常态 5-15 分钟），其余 120s 不变。
+    批231：custom（显式命令）900s；npm-test 300s（真实项目实测 48s、21 段）。"""
     import test_runner as tr
     assert tr._timeout_for(str(tmp_path), "maven") == 900
     assert tr._timeout_for(str(tmp_path), "gradle") == 900
     assert tr._timeout_for(str(tmp_path), "pytest") == 120
     assert tr._timeout_for(str(tmp_path), None) == 120
+    assert tr._timeout_for(str(tmp_path), "custom") == 900
+    assert tr._timeout_for(str(tmp_path), "npm-test") == 300
 
 
 def test_timeout_config_override_wins(tmp_path):
@@ -566,3 +569,260 @@ def test_coarse_result_honest_failure_message():
     assert "mise ERROR" in msg, "原始输出仍须在场（诊断面）"
     ok = tr._coarse_result("maven", 0, "BUILD SUCCESS")
     assert ok["status"] == "pass" and ok["failures"] == []
+
+
+# ─── 批231（评审 P0-3）：显式命令、嵌套探测、node:test 解析 ───────
+#
+# 标本：真实项目的工作区根 594 次放行 runner 全为 none、门禁盖章的 done 仅
+# 7/697；子包层 195 次 npm-test 真跑但计数全 0/0。根因三处：探测只认 tests/
+# 目录与 Python 测试文件名（嵌套的 *.test.mjs 认不出）；npm-test 只看退出码；
+# 无运行器话术把「手动置 done」列为出路。
+
+def _tap_summary(tests, passed, failed):
+    return (f"# tests {tests}\n# suites 0\n# pass {passed}\n# fail {failed}\n"
+            "# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 9\n")
+
+
+def _cfg(tmp_path, **test_runner):
+    (tmp_path / ".regress").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".regress" / "config.json").write_text(
+        json.dumps({"test_runner": test_runner}), encoding="utf-8")
+    return str(tmp_path)
+
+
+def test_cmd_config_overrides_detection(tmp_path):
+    """显式 test_runner.cmd 优先于一切自动探测（项目里同时有 pytest.ini）。
+    自动探测永远有认不出的形态，显式声明是确定性出口。"""
+    import test_runner as tr
+    p = _cfg(tmp_path, cmd="pnpm test")
+    (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    runner, cmd, cwd = tr._detect(p)
+    assert runner == "custom" and cwd == p
+    assert cmd[-1] == "pnpm test" and "-c" in cmd       # 经 shell 执行（跨平台前缀）
+    assert tr.detect_runner(p) == ("custom", cmd)      # 二元组入口同语义
+
+
+def test_cmd_cwd_relative_to_project_root(tmp_path):
+    """cwd 相对项目根（.regress 所在目录）——嵌套布局：根无 package.json，
+    测试入口在子包。"""
+    import test_runner as tr
+    p = _cfg(tmp_path, cmd="pnpm test", cwd="device-access-platform")
+    (tmp_path / "device-access-platform").mkdir()
+    runner, cmd, cwd = tr._detect(p)
+    assert runner == "custom"
+    assert cwd == os.path.join(p, "device-access-platform")
+
+
+def test_cmd_config_absent_keeps_autodetect(tmp_path):
+    """没填 cmd（空白串 / 非字符串）→ 自动探测原样；custom 缺省预算同 JVM 档。"""
+    import test_runner as tr
+    p = _cfg(tmp_path, cmd="   ")
+    (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    assert tr._detect(p)[0] == "pytest"
+    p2 = _cfg(tmp_path / "b", cmd=["not", "a", "string"])
+    assert tr._detect(p2)[0] is None
+    assert tr._timeout_for(p, "custom") == 900
+
+
+def test_parse_node_test_tap_summary():
+    """TAP 汇总行（node --test 在非终端下的缺省 reporter）：计数与失败名。"""
+    import test_runner as tr
+    out = ("TAP version 13\nok 1 - subtraction\n"
+           "not ok 2 - addition\n  ---\n  error: '2 === 3'\n  ...\n"
+           "ok 3 - skipped-by-directive # SKIP\n"
+           "not ok 4 - pending-case # TODO\n" + _tap_summary(4, 2, 1))
+    r = tr._parse_node_test(out, 1)
+    assert r["runner"] == "node-test" and r["status"] == "fail"
+    assert (r["total"], r["passed"], r["failed"]) == (4, 2, 1)
+    names = [f["test"] for f in r["failures"]]
+    assert "addition" in names
+    assert not any("SKIP" in n or "TODO" in n for n in names), "带指令的行不是失败"
+
+
+def test_parse_node_test_spec_reporter():
+    """spec reporter（终端下的缺省）：ℹ 前缀；todo 计入 skipped——跑了但不算验证。"""
+    import test_runner as tr
+    out = ("✔ addition (0.5ms)\n  ✖ subtraction (1.2ms)\n"
+           "ℹ tests 5\nℹ suites 0\nℹ pass 4\nℹ fail 1\nℹ cancelled 0\n"
+           "ℹ skipped 1\nℹ todo 1\nℹ duration_ms 20\n")
+    r = tr._parse_node_test(out, 1)
+    assert r["status"] == "fail" and (r["total"], r["passed"], r["failed"]) == (5, 4, 1)
+    assert r["skipped"] == 2
+    assert r["failures"][0]["test"] == "subtraction"
+
+
+def test_parse_node_test_sums_multiple_blocks():
+    """pnpm test 串联多段 node --test：各段汇总求和。只取最后一段=计数偏小，
+    行尾 N/N 对账跟着错（V1）。"""
+    import test_runner as tr
+    out = _tap_summary(3, 2, 1) + "\n> lint ok\n\n" + _tap_summary(10, 10, 0)
+    r = tr._parse_node_test(out, 1)
+    assert (r["total"], r["passed"], r["failed"]) == (13, 12, 1)
+    assert r["status"] == "fail"
+
+
+def test_parse_node_test_prefixed_blocks():
+    """带前缀的汇总段：pnpm --filter / -r 递归跑各包时每行前有「包名 脚本名: 」
+    ——真实项目 T 的 npm test 实测形态（首版正则要求行首是 #，这一类段整段漏算：
+    真机验收抓出，桩数据里不会出现）。"""
+    import test_runner as tr
+    pre = "apps/tenant-web test: "
+    out = (_tap_summary(17, 17, 0) + "\n"
+           + "".join(f"{pre}# {k} {v}\n" for k, v in
+                     (("tests", 87), ("suites", 6), ("pass", 67), ("fail", 0),
+                      ("cancelled", 0), ("skipped", 20), ("todo", 0)))
+           + pre + "# duration_ms 10594.99\n")
+    r = tr._parse_node_test(out, 0)
+    assert (r["total"], r["passed"], r["failed"], r["skipped"]) == (104, 84, 0, 20)
+    assert r["status"] == "pass"
+    fail_out = pre + "not ok 3 - login flow\n" + pre + _tap_summary(4, 3, 1)
+    assert tr._parse_node_test(fail_out, 1)["failures"][0]["test"] == "login flow"
+
+
+def test_parse_node_test_exit_code_wins_on_all_pass_counts():
+    """汇总行说全过、退出码却非零（测试之后的步骤挂了，如 lint）→ 判失败。"""
+    import test_runner as tr
+    assert tr._parse_node_test(_tap_summary(4, 4, 0), 1)["status"] == "fail"
+    assert tr._parse_node_test(_tap_summary(4, 4, 0), 0)["status"] == "pass"
+
+
+def test_parse_node_test_none_when_no_summary():
+    """没有汇总行 → None（调用方退粗粒度并标注 exit-only，不伪造计数）。"""
+    import test_runner as tr
+    assert tr._parse_node_test("BUILD SUCCESS\n", 0) is None
+    assert tr._parse_node_test("", 1) is None
+
+
+def test_looks_like_tests_accepts_nested_js_test_files(tmp_path):
+    """colocated 测试散在子目录（deploy/scripts/*.test.mjs）——顶层列表看不到；
+    下钻只对 npm-test 开放。返回强度：tests/ 目录 2、顶层测试文件 1、
+    仅下钻可见 0、不算 -1。"""
+    import test_runner as tr
+    sub = tmp_path / "pkg"
+    (sub / "deploy" / "scripts").mkdir(parents=True)
+    (sub / "deploy" / "scripts" / "architecture.test.mjs").write_text("", encoding="utf-8")
+    assert tr._looks_like_tests(str(sub), "npm-test") == 0
+    assert tr._looks_like_tests(str(sub), "jest") == -1, "非 npm-test 不下钻（旧保守规则）"
+    (sub / "deploy" / "scripts" / "architecture.test.mjs").unlink()
+    (sub / "src" / "x.spec.ts").parent.mkdir(parents=True)
+    (sub / "src" / "x.spec.ts").write_text("", encoding="utf-8")
+    assert tr._looks_like_tests(str(sub), "npm-test") == 0, "*.spec.* 同认"
+    (sub / "top.test.tsx").write_text("", encoding="utf-8")
+    assert tr._looks_like_tests(str(sub), "jest") == 1, "顶层 *.test.* 对任何 runner 都算"
+    (sub / "tests").mkdir()
+    assert tr._looks_like_tests(str(sub), "pytest") == 2
+
+
+def test_looks_like_tests_ignores_dependency_dirs(tmp_path):
+    """V3：测试文件只在 node_modules / 产物目录里 → 不算测试现场（依赖自带
+    测试不是本项目的），也不为其付出遍历代价。"""
+    import test_runner as tr
+    sub = tmp_path / "pkg"
+    (sub / "node_modules" / "dep").mkdir(parents=True)
+    (sub / "node_modules" / "dep" / "x.test.js").write_text("", encoding="utf-8")
+    (sub / ".next" / "cache").mkdir(parents=True)
+    (sub / ".next" / "cache" / "y.test.js").write_text("", encoding="utf-8")
+    assert tr._looks_like_tests(str(sub), "npm-test") == -1
+
+
+def test_looks_like_tests_bounded_walk(tmp_path):
+    """V3：下钻有界——深过上限的测试文件认不出（宁可漏认也不无界遍历：
+    _detect 每次提交都被调用，缓存键也调）。"""
+    import test_runner as tr
+    d = tmp_path / "pkg"
+    deep = d
+    for i in range(12):
+        deep = deep / f"L{i}"
+    deep.mkdir(parents=True)
+    (deep / "x.test.ts").write_text("", encoding="utf-8")
+    assert tr._looks_like_tests(str(d), "npm-test") == -1
+
+
+def test_detect_stronger_site_wins_over_directory_order(tmp_path):
+    """回归锚（真机验收抓出）：候选子项目按测试现场强度择优，并列才按目录序。
+
+    标本=本工作区的形状：目录序在前的子项目带 jest 依赖、测试文件嵌在 src/
+    （旧规则认不出），其后才是 pytest 子仓。首版对所有 runner 开放下钻，
+    前者被判成测试现场并抢走归属——门禁会去跑它的几个 jest 用例而不是全套
+    pytest。现：jest 子项目维持旧保守规则（不下钻=不算），归属不变；
+    即便换成能被下钻认出的 npm-test 子项目（强度 0），也胜不过 tests/ 目录（2）。"""
+    import test_runner as tr
+    root = tmp_path / "ws"
+    (root / ".regress").mkdir(parents=True)
+    a = root / "a-demo"
+    (a / "src").mkdir(parents=True)
+    (a / "package.json").write_text(json.dumps(
+        {"devDependencies": {"jest": "^29.0.0"}}), encoding="utf-8")
+    (a / "src" / "math.test.js").write_text("", encoding="utf-8")
+    b = root / "b-guard"
+    (b / "tests").mkdir(parents=True)
+    (b / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    (b / "tests" / "test_x.py").write_text("def test_x(): pass\n", encoding="utf-8")
+    runner, cmd, cwd = tr._detect(str(root))
+    assert (runner, cwd) == ("pytest", str(b))
+    # 换成下钻才认得出的 npm-test 子项目（强度 0）：仍胜不过 tests/ 目录（2）
+    (a / "package.json").write_text(json.dumps(
+        {"scripts": {"test": "node --test"}}), encoding="utf-8")
+    assert tr._detect(str(root))[0] == "pytest"
+    # 顶层测试文件（强度 1）同样胜过仅下钻可见（0）——与目录序无关
+    c = root / "c-top"
+    c.mkdir()
+    (c / "package.json").write_text(json.dumps(
+        {"scripts": {"test": "node --test"}}), encoding="utf-8")
+    (c / "y.test.js").write_text("", encoding="utf-8")
+    assert tr._detect(str(root))[2] == str(b)
+    # 没有更强的现场时，下钻可见的 npm-test 子项目才接管
+    (b / "tests" / "test_x.py").unlink()
+    import os
+    os.rmdir(b / "tests")
+    assert tr._detect(str(root))[0] == "npm-test"
+
+
+def test_detect_nested_package_with_colocated_tests(tmp_path):
+    """T 标本：工作区根无 package.json；子包有 test 脚本、测试文件是嵌套的
+    *.test.mjs——此前从根探测永远 none（根层 594 次放行 runner 全 none 的根因）。"""
+    import test_runner as tr
+    root = tmp_path / "ws"
+    (root / ".regress").mkdir(parents=True)
+    sub = root / "device-access-platform"
+    (sub / "deploy" / "scripts").mkdir(parents=True)
+    (sub / "package.json").write_text(json.dumps(
+        {"name": "dap", "scripts": {"test": "node --test deploy/scripts/"}}),
+        encoding="utf-8")
+    (sub / "deploy" / "scripts" / "a.test.mjs").write_text("", encoding="utf-8")
+    runner, cmd, cwd = tr._detect(str(root))
+    assert runner == "npm-test" and cwd == str(sub)
+
+
+def test_run_tests_npm_test_parses_node_summary(tmp_path, monkeypatch):
+    """真跑链路：npm-test 的输出含汇总行 → 取计数与失败名（此前只看退出码，
+    计数恒 0/0）。桩 npm 以退出码 1 回一段 TAP。"""
+    import test_runner as tr
+    from conftest import make_exec_stub
+    (tmp_path / "package.json").write_text(
+        json.dumps({"scripts": {"test": "node --test"}}), encoding="utf-8")
+    make_exec_stub(
+        tmp_path, "npm",
+        "printf '%s\\n' 'TAP version 13' 'ok 1 - subtraction' "
+        "'not ok 2 - addition' '# tests 3' '# suites 0' '# pass 2' '# fail 1' "
+        "'# cancelled 0' '# skipped 0' '# todo 0'\nexit 1\n",
+        "@echo off\r\n echo TAP version 13\r\n echo ok 1 - subtraction\r\n"
+        " echo not ok 2 - addition\r\n echo # tests 3\r\n echo # suites 0\r\n"
+        " echo # pass 2\r\n echo # fail 1\r\n echo # cancelled 0\r\n"
+        " echo # skipped 0\r\n echo # todo 0\r\n exit /b 1\r\n")
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ.get("PATH", ""))
+    r = tr.run_tests(str(tmp_path))
+    assert r["runner"] == "npm-test" and r["status"] == "fail"
+    assert (r["passed"], r["total"], r["failed"]) == (2, 3, 1)
+    assert r["parse"] == "node-test"
+    assert "addition" in [f["test"] for f in r["failures"]]
+
+
+def test_run_tests_custom_cmd_exit_only_is_flagged(tmp_path):
+    """显式命令没有汇总行 → 仍按退出码判，但如实标注 exit-only（不伪造计数；
+    事件里看得见「没解析出用例级结果」）。"""
+    import test_runner as tr
+    p = _cfg(tmp_path, cmd="exit 0")
+    r = tr.run_tests(p)
+    assert r["runner"] == "custom" and r["status"] == "pass"
+    assert r["parse"] == "exit-only" and r["passed"] == 0 and r["total"] == 0

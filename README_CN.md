@@ -162,6 +162,11 @@ ignored），AI 无投票权——门禁数字不自己给自己打分，比厂�
 {"strict": true, "read_before_edit_ratio": 2}
 ```
 
+门禁认不出项目的测试时（拦截消息会明说），显式声明测试命令——`cwd` 相对项目根，可省：
+```json
+{"test_runner": {"cmd": "pnpm test", "cwd": "device-access-platform"}}
+```
+
 ## 安装架构
 
 代码全局装一次（`~/.zcode/`），数据各项目独立（`项目/.regress/`）。
@@ -172,7 +177,7 @@ ignored），AI 无投票权——门禁数字不自己给自己打分，比厂�
 
 **实况（由 gen_reference.py 生成，勿手改本区）**
 
-- 命令：16 个 · hook 注册：11 个事件条目 · 测试函数：1079 个
+- 命令：16 个 · hook 注册：11 个事件条目 · 测试函数：1098 个
 
 | 命令 | 说明 |
 |---|---|

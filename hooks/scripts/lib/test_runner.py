@@ -162,23 +162,100 @@ def _parse_junitxml(path):
             "skipped": skipped}
 
 
-def _looks_like_tests(d):
+# 批231（评审 P0-3）：JS 系 colocated 测试文件命名——真实项目 T 的测试全是
+# *.test.mjs / *.test.ts 散在子包深处（deploy/scripts/、packages/config/）
+_JS_TEST_RE = re.compile(r"\.(test|spec)\.[cm]?[jt]sx?$", re.I)
+_WALK_SKIP = _SKIP_DIRS | {".next", ".nuxt", ".turbo", ".cache", ".output", "out",
+                           "coverage", ".pnpm-store", ".yarn", "bower_components"}
+_LOOKS_MAX_DEPTH = 6        # 下钻深度上限（相对传入目录）
+_LOOKS_MAX_ENTRIES = 6000   # 遍历条目上限——_detect 每次提交都被调用，缓存键也调
+
+
+def _looks_like_tests(d, runner=None):
     """子目录像不像测试现场（P0-4 顾问补强：marker 必须与测试文件同时在场，
-    防误扫依赖/样例目录选错 cwd）。"""
+    防误扫依赖/样例目录选错 cwd）。返回强度：-1=不算；0/1/2 见下。
+
+    批231 分三档：
+    - 2：有 tests/ 目录（旧规则的强信号）
+    - 1：顶层有测试文件——Python 测试文件名，或 *.test.* / *.spec.*
+          （新增：JS 系 colocated 命名）
+    - 0：仅当 runner 是 npm-test（package.json 的 test 脚本）——顶层没有时做
+          有界下钻。colocated JS 测试散在子目录是这类项目的常态（T 的根层
+          594 次放行 runner 全 none 的根因）。跳过依赖与产物目录（node_modules
+          里依赖自带的测试不是本项目的），深度与条目数双上限。
+    下钻**只对 npm-test 开放**：首版对所有 runner 开放，真机验收抓出回归——
+    本工作区里一个带 jest 依赖、测试文件嵌在 src/ 的小项目按目录序排在
+    pytest 子仓之前，被抢先选中（门禁会去跑它的几个 jest 用例而不是全套
+    pytest）。jest / vitest / pytest 等维持旧保守规则，行为不变。"""
     if os.path.isdir(os.path.join(d, "tests")):
-        return True
+        return 2
+
+    def _is_test(name):
+        return (name.startswith("test_") or name.endswith("_test.py")
+                or name == "conftest.py" or bool(_JS_TEST_RE.search(name)))
+
     try:
-        return any(f.startswith("test_") or f.endswith("_test.py")
-                   or f == "conftest.py" for f in os.listdir(d))
+        names = os.listdir(d)
     except (IOError, OSError):
-        return False
+        return -1
+    if any(_is_test(f) for f in names):
+        return 1
+    if runner != "npm-test":
+        return -1
+    base = d.rstrip(os.sep).count(os.sep)
+    seen = len(names)
+    for cur, dirs, files in os.walk(d):
+        dirs[:] = sorted(x for x in dirs if x not in _WALK_SKIP
+                         and not x.startswith("."))
+        if cur.count(os.sep) - base >= _LOOKS_MAX_DEPTH:
+            dirs[:] = []
+        if any(_is_test(f) for f in files):
+            return 0
+        seen += len(dirs) + len(files)
+        if seen > _LOOKS_MAX_ENTRIES:
+            return -1
+    return -1
+
+
+def _runner_cfg(project_dir):
+    """项目 config 的 test_runner 节（dict；无 config / 坏 config / 节非对象 → {}）。"""
+    try:
+        with open(os.path.join(project_dir, ".regress", "config.json"),
+                  encoding="utf-8") as f:
+            cfg = json.load(f).get("test_runner")
+        return cfg if isinstance(cfg, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _shell_prefix():
+    """显式命令经 shell 执行的前缀：POSIX 用 bash（无 bash 退 sh）；Windows
+    优先 Git for Windows 的 bash（与脆弱点 verify 命令同款策略，批191），
+    无 bash 退 cmd /c。"""
+    if sys.platform == "win32":
+        b = shutil.which("bash")
+        return [b, "-c"] if b else ["cmd", "/c"]
+    return [shutil.which("bash") or "sh", "-c"]
 
 
 def _detect(project_dir):
-    """探测（runner, cmd, cwd）：project_dir 优先；找不到再扫一层子目录
-    （嵌套仓布局：.regress 在工作区根、代码+pytest.ini 在子仓——评审批次一
-    P0-4，治"17 份清单 0 份 hook 标 done"的根因）。子目录命中需 marker 与
-    测试文件同在。"""
+    """探测（runner, cmd, cwd）：显式声明 → project_dir → 扫一层子目录。
+
+    批231 起最优先看 config test_runner.cmd（可选 cwd，相对 project_dir）：
+    自动探测永远有认不出的形态，显式声明是确定性出口；runner 记作 custom。
+    子目录扫描（嵌套仓布局：.regress 在工作区根、代码+pytest.ini 在子仓——
+    评审批次一 P0-4，治"17 份清单 0 份 hook 标 done"的根因）：候选子项目按
+    测试现场强度择优（_looks_like_tests），并列才按目录序——旧规则认得出的
+    现场（强度 ≥1）恒胜过靠下钻才发现的（0），所以旧规则本有归属的工作区
+    行为不变。自动探测仍是兜底不是全覆盖，多子包的全覆盖靠显式 cmd。"""
+    cfg = _runner_cfg(project_dir)
+    declared = cfg.get("cmd")
+    if isinstance(declared, str) and declared.strip():
+        cwd = project_dir
+        sub = cfg.get("cwd")
+        if isinstance(sub, str) and sub.strip():
+            cwd = os.path.normpath(os.path.join(project_dir, sub.strip()))
+        return "custom", _shell_prefix() + [declared], cwd
     runner, cmd = _detect_in(project_dir)
     if runner:
         return runner, cmd, project_dir
@@ -186,20 +263,31 @@ def _detect(project_dir):
         subs = sorted(os.listdir(project_dir))
     except (IOError, OSError):
         subs = []
+    best = None  # (strength, runner, cmd, sub)
     for name in subs:
         sub = os.path.join(project_dir, name)
         if not os.path.isdir(sub) or name in _SKIP_DIRS or name.startswith("."):
             continue
         runner, cmd = _detect_in(sub)
-        if runner and _looks_like_tests(sub):
-            return runner, cmd, sub
+        if not runner:
+            continue
+        strength = _looks_like_tests(sub, runner)
+        if strength < 0:
+            continue
+        if best is None or strength > best[0]:
+            best = (strength, runner, cmd, sub)
+    if best is not None:
+        return best[1], best[2], best[3]
     return None, None, project_dir
 
 
 # 分档缺省（批215，公网 issue#4 次生1）：maven/gradle 全量测试常态 5-15 分钟
 # （Spring Boot 自述），120s 连热身都不够=必然超时记 fail；其余 runner 维持
-# 120s。config 覆写钮优先级不变。
-_TIMEOUT_DEFAULTS = {"maven": 900, "gradle": 900}
+# 120s。config 覆写钮优先级不变。批231：custom（显式声明的命令）同 JVM 档——
+# 它常是「装依赖+构建+测试」的串联，属项目自定的重型入口；npm-test（package.json
+# 的 test 脚本）300s——真实项目 T 实测 48s（21 段、1246 例），机器有负载时
+# 120s 余量太紧。
+_TIMEOUT_DEFAULTS = {"maven": 900, "gradle": 900, "custom": 900, "npm-test": 300}
 
 
 def _timeout_for(project_dir, runner=None):
@@ -350,6 +438,18 @@ def run_tests(project_dir, timeout=None, extra_args=None):
         result = _parse_jest(output, exit_code, project_dir)
     elif runner == "pytest":
         result = _parse_pytest(output, exit_code, project_dir)
+    elif runner in ("npm-test", "custom"):
+        # 批231（评审 P0-3）：先认 node:test 的汇总行取计数——此前 npm-test 只看
+        # 退出码，T 的子包层 195 次真跑计数全是 0/0（行尾 N/N 对账随之失效）。
+        # 取不到汇总行退粗粒度并如实标注 exit-only：0/0 放行仍是放行，但事件里
+        # 带着「没解析出用例级结果」，看得见。
+        result = _parse_node_test(output, exit_code)
+        if result is not None:
+            result["runner"] = runner
+            result["parse"] = "node-test"
+        else:
+            result = _coarse_result(runner, exit_code, output)
+            result["parse"] = "exit-only"
     else:
         # mvn/gradle/go：靠 exit code 判断，不精细解析（批215 抽出可测）
         result = _coarse_result(runner, exit_code, output)
@@ -370,6 +470,63 @@ def _read_jest_coverage(project_dir):
         return round(total) if isinstance(total, (int, float)) else None
     except (IOError, json.JSONDecodeError, KeyError):
         return None
+
+
+# node:test（node --test）汇总行。两种 reporter：非终端下缺省 TAP（"# tests N"），
+# 终端下缺省 spec（"ℹ tests N"）。pnpm test 串联多段 node --test 时输出里有
+# 多段汇总——逐段求和（只取最后一段=计数偏小，行尾 N/N 对账跟着错）。
+# 汇总行可带前缀：pnpm --filter / -r 递归跑各包时每行前有「包名 脚本名: 」
+# （"apps/tenant-web test: # pass 67"）——真实项目 T 的 npm test 实测形态，
+# 桩数据里不会出现；前缀=不含 # 的任意文本。
+_NODE_TAP_SUMMARY = re.compile(
+    r"^[^#\n]*#\s+(tests|pass|fail|cancelled|skipped|todo)\s+(\d+)\s*$", re.M)
+_NODE_SPEC_SUMMARY = re.compile(
+    r"^ℹ\s+(tests|pass|fail|cancelled|skipped|todo)\s+(\d+)", re.M)
+_NODE_TAP_FAIL = re.compile(
+    r"^[^#\n]*?not ok \d+ - (.+?)(?:\s*#\s*(SKIP|TODO))?\s*$", re.M)
+_NODE_SPEC_FAIL = re.compile(r"^\s*✖\s+(.+?)(?:\s+\(\d+(?:\.\d+)?ms\))?\s*$", re.M)
+
+
+def _parse_node_test(output, exit_code):
+    """node:test 汇总行解析（批231）。返回结果 dict；输出里没有汇总行 → None。
+
+    口径：total=tests；failed=fail+cancelled；skipped=skipped+todo——node 的
+    todo 是「跑了但不算验证」，与 pytest xfail 语义不同，保守计入跳过，让
+    「跳过不是通过」的门禁看得见它。退出码非零一律判失败（测试之后的步骤
+    挂了，如 lint）。带 # SKIP / # TODO 指令的 not ok 行不是失败。"""
+    if not output:
+        return None
+    tot = {}
+    for pat in (_NODE_TAP_SUMMARY, _NODE_SPEC_SUMMARY):
+        for m in pat.finditer(output):
+            k, v = m.group(1), int(m.group(2))
+            tot[k] = tot.get(k, 0) + v
+    if "tests" not in tot:
+        return None
+    todo = tot.get("todo", 0)
+    failed = tot.get("fail", 0) + tot.get("cancelled", 0)
+    passed = tot.get("pass", 0)
+    names = [m.group(1).strip() for m in _NODE_TAP_FAIL.finditer(output)
+             if not m.group(2)]
+    names += [m.group(1).strip() for m in _NODE_SPEC_FAIL.finditer(output)]
+    ok = exit_code == 0 and failed == 0
+    if names:
+        failures = [{"test": n[:200], "message": ""} for n in names[:20]]
+    elif not ok:
+        failures = [{
+            "test": "(unknown)",
+            "message": "node:test 汇总行报失败但未取到失败用例名：" + output[-300:]}]
+    else:
+        failures = []
+    return {
+        "runner": "node-test",
+        "status": "pass" if ok else "fail",
+        "total": tot["tests"], "passed": passed, "failed": failed,
+        "skipped": tot.get("skipped", 0) + todo, "todo": todo,
+        "duration_ms": 0,
+        "failures": failures,
+        "raw_snippet": "" if ok else output[-300:],
+    }
 
 
 def _parse_jest(output, exit_code, project_dir=None):

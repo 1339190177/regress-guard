@@ -596,6 +596,95 @@ def cache_stats(regress_dir):
     return out
 
 
+def _load_history_with_archive(regress_dir):
+    """live + 归档全窗口。load_history 只读 live——live 满 500 条即归档，
+    高频项目的 live 窗口不到一天，全窗口口径的统计必须连归档一起读。"""
+    events = list(load_history(regress_dir))
+    archive = os.path.join(regress_dir, "history-archive.jsonl")
+    try:
+        with open(archive, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    try:
+                        events.append(json.loads(line))
+                    except json.JSONDecodeError:
+                        continue
+    except (OSError, ValueError):
+        pass
+    return events
+
+
+def stamp_rate(regress_dir):
+    """门禁盖章率（批231，评审 P0-5）：让自称 done 一眼可见。只聚合不判断。
+
+    标本：真实项目 T 的工作区根 done 697 份仅 7 份门禁盖章；放行 594 次
+    runner 全为 none。两个口径各答一个问题：
+    - 清单面（manifest_rate）：done 清单里，多少是门禁跑过测试后盖的章
+      （test_verified_by: hook）？其余按自称来源分桶（worker / manual / 无戳）。
+    - 事件面（event_rate）：放行事件里，多少真跑过测试（runner 非 none）？
+      未跑的按 note 分桶（no_active_manifest / foreign_active_manifest_untouched /
+      quick_no_runner_exempt …）。
+    分母为空时比率记 None——不把「没有样本」伪造成 0% 或 100%。
+    """
+    from collections import Counter
+    try:
+        import glob
+        from manifest_fields import frontmatter, field, STATUS_RE
+    except ImportError:
+        return None
+    done = hook = 0
+    self_by = Counter()
+    for p in sorted(glob.glob(os.path.join(regress_dir, "manifests", "*.md"))):
+        try:
+            with open(p, encoding="utf-8", errors="replace") as f:
+                fm = frontmatter(f.read())
+        except OSError:
+            continue
+        if fm is None:
+            continue
+        sm = STATUS_RE.search(fm)
+        if not sm or sm.group(1) not in ("done", "completed"):
+            continue
+        done += 1
+        v = field(fm, "test_verified_by")
+        if v == "hook":
+            hook += 1
+        else:
+            # 自称来源归桶。该字段对 AI 是自由文本（早期清单写整段实测记录，
+            # 逐条成桶=不可读）：按前缀归成 manual / worker / 其他自述 / 无戳。
+            vl = v.strip().lower()
+            if not vl:
+                bucket = "无戳"
+            elif vl.startswith("manual"):
+                bucket = "manual"
+            elif vl.startswith("worker"):
+                bucket = "worker"
+            else:
+                bucket = "其他自述"
+            self_by[bucket] += 1
+    passed = ran = 0
+    unverified_by = Counter()
+    for e in _load_history_with_archive(regress_dir):
+        if e.get("event") != "commit_passed":
+            continue
+        passed += 1
+        if str(e.get("runner") or "none") in ("", "none"):
+            unverified_by[str(e.get("note") or "未注明")] += 1
+        else:
+            ran += 1
+    self_n = sum(self_by.values())
+    return {
+        "done": done, "hook": hook, "self": self_n,
+        "self_by": dict(self_by),
+        "manifest_rate": round(hook / done, 2) if done else None,
+        "passed": passed, "passed_ran": ran,
+        "passed_unverified": sum(unverified_by.values()),
+        "unverified_by": dict(unverified_by),
+        "event_rate": round(ran / passed, 2) if passed else None,
+    }
+
+
 def outofband_summary(regress_dir):
     """批145：带外提交 vs 门禁提交聚合（材料包 B 可见性）。
 
@@ -781,6 +870,25 @@ if __name__ == "__main__":
             for f in r["features"]:
                 d = f"{f['days_since']}天" if f["days_since"] is not None else "?"
                 print(f"  {f['status']:>13}  {f['slug']}（出厂 {d}，火 {f['fires']} 次）")
+    elif cmd == "stamp":
+        # 批231（评审 P0-5）：门禁盖章率——/regress-stats 首行。清单面答
+        # 「done 有多少是门禁盖的」，事件面答「放行有多少真跑过测试」。
+        s = stamp_rate(regress_dir)
+        if s is None:
+            print("门禁盖章率：缺（清单字段读取库不可用）")
+        else:
+            mr = f"{s['manifest_rate']:.0%}" if s["manifest_rate"] is not None else "缺（零 done）"
+            self_parts = " / ".join(f"{k} {v}" for k, v in sorted(s["self_by"].items()))
+            print(f"门禁盖章率：done {s['done']} 份｜门禁盖章 {s['hook']}（{mr}）"
+                  f"｜自称 {s['self']}" + (f"（{self_parts}）" if self_parts else ""))
+            unv = " / ".join(f"{k} {v}" for k, v in sorted(s["unverified_by"].items()))
+            if s["passed"]:
+                er = f"{s['event_rate']:.0%}"
+                print(f"放行事件：{s['passed']} 次（live+归档全窗口）｜真跑测试 "
+                      f"{s['passed_ran']}（{er}）｜未跑测试 {s['passed_unverified']}"
+                      + (f"（{unv}）" if unv else ""))
+            else:
+                print("放行事件：0 次")
     elif cmd == "outofband":
         # 批145（材料包 B 可见性）：带外提交聚合——init 装的 post-commit
         # observer 记 commit_observed（按 source 分桶），门禁记 passed/blocked/

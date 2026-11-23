@@ -1994,14 +1994,23 @@ def main():
         # （P1#11 去重：旧行为连记两条同毫秒 record——stats 的比率全体翻倍）
         record(regress_dir, "commit_blocked", manifest_id,
                reason="no_test_runner", runner=runner, manifest_status=mstatus)
+        # 批231（评审 P0-3）：话术不再把「手动置 done」列为出路——真实项目 T 的
+        # 根层探测不到运行器，旧话术亲手把「置 done」教给模型，项目据此把「先置
+        # done 再提交」写成了正式流程（根层 697 份 done 仅 7 份门禁盖章）。
+        # 出路改指显式声明 / 探测 / quick 模式；留痕语义（reason=no_test_runner）不变。
         msg = (
             f"未检测到测试运行器（{runner}），无法自动验证测试。\n"
-            f"清单状态为 {mstatus}（需改为 done/completed 才能放行）。\n\n"
-            "解决方法：\n"
-            "  - Java 项目：确保 mvn 在 PATH（brew install maven / apt install maven）\n"
-            "  - Node 项目：npm i -D jest\n"
-            "  - Python 项目：pip install pytest\n"
-            "  - 或在清单中标记 status: done（手动确认无需测试）"
+            f"清单状态为 {mstatus}。\n\n"
+            "接通测试的三条路（按推荐序）：\n"
+            "  1. 显式声明测试命令：.regress/config.json 加\n"
+            "       \"test_runner\": {\"cmd\": \"<测试命令>\", "
+            "\"cwd\": \"<相对项目根的子目录，可省>\"}\n"
+            "     门禁会跑它；命令输出含 node:test 汇总行时取计数\n"
+            "  2. 让自动探测认得出：子项目根放 package.json 的 test 脚本，"
+            "测试文件用 *.test.* 命名；或装 jest / vitest / pytest\n"
+            "  3. 文档型或确实无测试的小改动：/regress-quick 走 quick 模式清单"
+            "（≤3 文件，豁免留痕）\n\n"
+            "不要把清单改成 done 来绕过这一步——done 由门禁盖章，不由 AI 自称。"
         )
         if strict:
             emit_block(msg)

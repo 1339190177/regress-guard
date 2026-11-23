@@ -2030,3 +2030,22 @@ def test_attribution_score_zero_tie_deterministic_note():
     a = _attribution_score(["README.md"], {"README.md"})
     b = _attribution_score([".regress/x"], {"README.md"})
     assert a[0] == b[0] == 0, "纯通用件=双双零分，胜负归调用点字典序"
+
+
+# ─── 批231（评审 P0-3 / 断线二根因三）──────────────────────
+
+def test_no_test_runner_message_points_to_cmd_config_not_self_done(project):
+    """无运行器的拦截话术不得再把「手动置 done」当出路。
+
+    标本：真实项目 T 的工作区根探测不到运行器，拦截话术亲手把「置 done」教给
+    模型——项目据此把「先置 done 再提交」写成了正式流程（根层 697 份 done 仅
+    7 份门禁盖章）。出路改指 test_runner.cmd 显式声明与 quick 模式。"""
+    code, err, _ = run_guard("git commit -m 改动（R1）；1/1", project)
+    assert code == 2
+    assert "手动确认无需测试" not in err
+    assert "需改为 done" not in err, "括注里的「改成 done 才放行」同样是置 done 指令"
+    assert "test_runner" in err and "cmd" in err
+    assert "/regress-quick" in err
+    events = read_history(project)
+    assert any(e["event"] == "commit_blocked" and e.get("reason") == "no_test_runner"
+               for e in events), "话术改了，拦截原因与留痕语义不变"
