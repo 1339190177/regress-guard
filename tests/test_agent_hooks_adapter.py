@@ -9,6 +9,8 @@ import os
 import subprocess
 import sys
 
+import pytest
+
 LIB = os.path.join(os.path.dirname(__file__), "..", "hooks", "scripts", "lib")
 sys.path.insert(0, LIB)
 
@@ -176,6 +178,40 @@ def test_envelope_shape():
 
 # ── 真门禁 E2E（deny + allow 两态）─────────────────────────
 
+@pytest.fixture
+def guard_env_isolated(monkeypatch):
+    """批229：把 pytest 的治理隔离变量补进适配器门禁子进程的 env。
+
+    适配器 _run_guard 给子进程白名单 env（PATH/HOME/LANG/TERM/TMPDIR/SYSTEMROOT
+    ——镜像 launcher 对提交门禁的拒列式设计，生产上是对的），conftest 设的
+    RG_MACHINE_NOTIFY / RG_PENDING_LEDGER / RG_SEND_LEDGER 因此到不了门禁：
+    门禁按默认路径读真机 ~/.zcode/regress-notify.json 的企微凭据、写真机台账。
+    病灶：每跑一次套件向用户手机发一条真推送「【e2e】⛔ 提交被拦 R1」
+    （2026-10-30 起 84 条，wecom-send.log 实证）——conftest 注释里 v1.31.4
+    同类病例在适配器路径上的复发。只补测试侧，不动适配器的防注入面；
+    只对已带 env 的子进程调用合并，git 等裸调用原样。"""
+    import agent_hooks_adapter as adapter
+    real_run = adapter.subprocess.run
+    iso = {k: v for k, v in os.environ.items()
+           if k.startswith(("RG_", "REGRESS_"))}
+
+    def _run(*args, **kwargs):
+        if "env" in kwargs:
+            kwargs["env"] = {**(kwargs["env"] or {}), **iso}
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(adapter.subprocess, "run", _run)
+    return iso
+
+
+def _lines(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return sum(1 for _ in f)
+    except OSError:
+        return 0
+
+
 def _mk_project(tmp_path, with_manifest):
     proj = tmp_path / "e2e"
     proj.mkdir()
@@ -193,7 +229,7 @@ def _mk_project(tmp_path, with_manifest):
     return proj
 
 
-def test_e2e_deny_through_real_guard(tmp_path):
+def test_e2e_deny_through_real_guard(tmp_path, guard_env_isolated):
     """真门禁 E2E deny：清单在场+暂存未声明文件 → F3 拦 → deny+
     reason=regress_guard:blocked+evidence.exit_code=2。"""
     proj = _mk_project(tmp_path, with_manifest=True)
@@ -210,7 +246,7 @@ def test_e2e_deny_through_real_guard(tmp_path):
     assert "不在回归清单" in (v.get("message") or "")
 
 
-def test_e2e_allow_through_real_guard(tmp_path):
+def test_e2e_allow_through_real_guard(tmp_path, guard_env_isolated):
     """真门禁 E2E allow：无治理结构的裸仓 → 门禁放行（exit 0）。"""
     proj = _mk_project(tmp_path, with_manifest=False)
     (proj / "src").mkdir()
@@ -226,3 +262,24 @@ def test_e2e_allow_through_real_guard(tmp_path):
                           {"command": "git commit -m followup"}))
     assert v["decision"] == "allow", v
     assert v["evidence"]["exit_code"] == 0
+
+
+def test_guard_subprocess_inherits_isolation_env(tmp_path, guard_env_isolated):
+    """批229 回归锚（行为面）：真门禁 deny 后，待决条目落进夹具台账而不是
+    真机台账——隔离变量须整体到达门禁子进程。修法若退回「只在该用例里关
+    推送」（台账污染面仍在），或适配器改了 env 白名单而夹具没跟上，此锚会红。"""
+    proj = _mk_project(tmp_path, with_manifest=True)
+    (proj / "src").mkdir()
+    (proj / "src" / "undeclared.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(proj), "add", "src/undeclared.py"],
+                   check=True)
+    ledger = os.environ["RG_PENDING_LEDGER"]  # conftest：tmp_path/no-pending.jsonl
+    real_ledger = os.path.expanduser("~/.zcode/regress-pending.jsonl")
+    real_before = _lines(real_ledger)
+    it = RegressGuardInterceptor(project_dir=str(proj))
+    v = it.intercept(_ctx("i1", "Bash",
+                          {"command": "git commit -m 改动（R1）；1/1"}))
+    assert v["decision"] == "deny", v
+    with open(ledger, encoding="utf-8") as f:
+        assert "提交被拦" in f.read(), "待决条目没落进夹具台账——隔离变量未到达门禁子进程"
+    assert _lines(real_ledger) == real_before, "待决条目写进了真机台账"
