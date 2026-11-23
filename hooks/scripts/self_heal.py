@@ -57,7 +57,8 @@ SOURCE_CANDIDATES = [
 REQUIRED_HOOK_FILES = ["launcher.js", "pre_commit_guard.py", "read_before_edit_guard.py", "heldout_gate.py",
                        "prompt_intercept.py", "reflection_check.py", "fail_watch.py",
                        "risk_watch.py", "compact_notice.py", "execution_valve.py",
-                       "boundary_guard.py", "stop_notify.py", "plan_bridge.py"]
+                       "boundary_guard.py", "stop_notify.py", "plan_bridge.py",
+                       "agent_dispatch_guard.py"]  # 批232：派发口守卫入册（部署对账卫兵点名）
 REQUIRED_LIB_FILES = [
     "manifest_parser.py", "git_diff_analyzer.py",
     "test_runner.py", "history.py", "filelock.py", "self_heal.py",

@@ -18,7 +18,7 @@ UNINSTALL_PY = os.path.abspath(os.path.join(os.path.dirname(HOOKS), "..", "unins
 # 每个事件里必须注册到的脚本名（与 install.py 语义对齐）
 REQUIRED = {
     "PreToolUse": ["launcher.js", "boundary_guard", "execution_valve",
-                   "read_before_edit_guard"],
+                   "read_before_edit_guard", "agent_dispatch_guard"],
     "PostToolUse": ["risk_watch", "read_before_edit_guard", "plan_bridge"],
     "PostToolUseFailure": ["fail_watch", "plan_bridge"],
     "SessionStart": ["self_heal", "compact_notice"],
@@ -93,7 +93,7 @@ def test_uninstall_filters_all_guard_scripts():
     src = open(UNINSTALL_PY, encoding="utf-8").read()
     for name in ("stop_notify", "boundary_guard", "execution_valve",
                  "fail_watch", "risk_watch", "compact_notice", "prompt_intercept",
-                 "plan_bridge"):
+                 "plan_bridge", "agent_dispatch_guard"):
         assert name in src, f"uninstall 过滤漏 {name}"
 
 

@@ -95,7 +95,7 @@ def test_uninstall_zero_residue(tmp_path):
     cfg = json.load(open(zh / "cli" / "config.json", encoding="utf-8"))
     blob = json.dumps(cfg)
     for token in ("launcher.js", "boundary_guard", "self_heal",
-                  "pre_commit_guard", "regress-guard"):
+                  "pre_commit_guard", "regress-guard", "agent_dispatch_guard"):
         assert token not in blob, f"卸载残留 {token}"
     assert not (zh / "regress-guard-hooks").exists()
     assert not (zh / "regress-guard-docs").exists()
@@ -116,3 +116,25 @@ def test_install_guards_fail_closed(tmp_path):
     assert guards["boundary_guard@Bash"]["timeout"] >= 30
     assert guards["boundary_guard@Edit|Write|ApplyPatch"]["timeout"] >= 30
     assert guards["execution_valve@Bash"]["timeout"] >= 30
+
+
+def test_install_registers_dispatch_guard(tmp_path):
+    """批232（评审 P0-4）：派发口条目在场——matcher Agent|Task、经 launcher 路由、
+    与 hooks.json 同款；劝导层不带 onError:deny（守卫自身故障不拦全机派发）。
+    安装轨漏了这条=子代理拿不到派发纪律，而插件轨有（P0-2 族漂移）。"""
+    import json as _json
+    hooks_json = _json.load(open(os.path.join(ROOT, "hooks", "hooks.json"),
+                                 encoding="utf-8"))["hooks"]["PreToolUse"]
+    ref = [h for e in hooks_json if e.get("matcher") == "Agent|Task"
+           for h in e["hooks"]]
+    assert len(ref) == 1 and "agent_dispatch_guard.py" in ref[0]["command"]
+    zh = _sandbox(tmp_path)
+    _install(zh)
+    entries = [e for e in _events(zh)["PreToolUse"] if e.get("matcher") == "Agent|Task"]
+    assert len(entries) == 1, "派发口条目须恰好一组（幂等：二跑不翻倍）"
+    (hook,) = entries[0]["hooks"]
+    assert hook["command"].endswith("launcher.js\" agent_dispatch_guard.py")
+    assert hook.get("onError") == ref[0].get("onError"), "两处注册面的 onError 须一致"
+    assert "agent_dispatch_guard.py" not in _json.dumps(
+        _events(zh)["Stop"]), "派发守卫只挂 PreToolUse"
+    (zh / "regress-guard-hooks" / "agent_dispatch_guard.py").read_text(encoding="utf-8")

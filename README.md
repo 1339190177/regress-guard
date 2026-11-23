@@ -144,6 +144,10 @@ gate-pass end to end.
   the host to continue the turn when user corrections are left unhandled or
   an acute failure storm is detected (at most twice per cause per session;
   `.regress/config.json` → `stop_continue.enabled=false` turns it off).
+  Subagent tool calls trigger no hooks at all (verified 2026-11-23); since
+  v2.8.29 a PreToolUse hook on `Agent|Task` injects dispatch discipline and
+  the active manifest boundaries into every subagent prompt and journals each
+  dispatch (`agent_dispatch.enabled=false` turns it off) — advisory, not enforced.
 - **Resident timers (optional, v2.6+ ecosystem)**: PR review (pr-gate, 90 s
   fallback sweep), effect tracking, stuck-watch liveness, proposal sweep —
   systemd **user-level** units, installed only when you explicitly enable the
@@ -165,7 +169,7 @@ MIT. Third-party: none at runtime (stdlib only).
 
 **实况（由 gen_reference.py 生成，勿手改本区）**
 
-- 命令：16 个 · hook 注册：11 个事件条目 · 测试函数：1098 个
+- 命令：16 个 · hook 注册：12 个事件条目 · 测试函数：1115 个
 
 | 命令 | 说明 |
 |---|---|

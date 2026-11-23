@@ -43,6 +43,7 @@ ENTRY_SCRIPTS = [
     "boundary_guard.py",
     "stop_notify.py",
     "plan_bridge.py",
+    "agent_dispatch_guard.py",
 ]
 # self_heal 特例：摊平布局放 lib/（历史契约，self_heal 自身驻 lib/）
 
@@ -324,6 +325,19 @@ def register_hooks() -> None:
     else:
         events["PreToolUse"].append({"matcher": "Bash", "hooks": [valve_entry]})
 
+    # PreToolUse(Agent|Task)：派发口纪律注入（批232，评审 P0-4）——宿主不对
+    # 子代理的工具调用触发钩子，边界守卫/执行阀/提交门禁对子代理不生效；
+    # 这里是宿主里唯一能伸进子代理的位置（updatedInput 改写 prompt）。
+    # 劝导层：onError 取缺省、自身异常不拦派发——不把它做成全机子代理派发的单点。
+    dispatch_entry = {
+        "type": "command",
+        "command": _launcher_cmd(HOOK_HOME, "agent_dispatch_guard.py"),
+        "timeout": GUARD_TIMEOUT_S,
+        "statusMessage": "regress-guard: 派发口纪律注入...",
+    }
+    events["PreToolUse"] = _drop(events.get("PreToolUse", []), "agent_dispatch_guard") + [
+        {"matcher": "Agent|Task", "hooks": [dispatch_entry]}]
+
     # v1.39 原生计划模式桥：ExitPlanMode 批准转录 / 拒绝化石
     bridge_post = {
         "type": "command",
@@ -376,7 +390,7 @@ def inject_agents() -> None:
 5. 改 >=3 个文件时 hook 会触发 pre-mortem：假设出bug最可能是什么？
 6. **不可逆命令要令牌**：mkfs/dd if=/force push/DROP/TRUNCATE/项目外 rm -rf 会被执行阀拦，确要执行须显式加 REGRESS_CONFIRM=YES 前缀（禁止习惯性携带）
 7. **失败/风险/用户纠正自动入地层**（.regress/journal/，append-only）——别删，那是未来会话的考古资产；重大决策（含否决过的方案）写 .regress/decisions.md
-8. **开发边界**：活跃清单外/边界外的文件 Edit/Write 会被 hook **事前拦截**——别绕，扩界的唯一出口是 /regress-track 回写（留痕）；边界不是拖慢，是把 token 和质量都省下来（6B→1B 实证）
+8. **开发边界**：活跃清单外/边界外的文件 Edit/Write 会被 hook **事前拦截**——别绕，扩界的唯一出口是 /regress-track 回写（留痕）；边界不是拖慢，是把 token 和质量都省下来（6B→1B 实证）；**子代理内部不过钩子**（派发口只注入纪律），集成与提交必须回主会话
 9. **受阻是一等状态**：卡住别硬磨别绕过——`plan_approve.py <清单> --block --reason --need` 四问落产物并转达人类（受阻期间边界守卫拦编辑）；解阻后 `--unblock`
 10. **假设被证伪别悄悄改**：verify 实测推翻清单推测时，追加「假设失效记录」（was→reality→evidence）+ `journal.py . add assumption_broken`——失效过程比结论值钱
 11. **顾问预审（伪全自动）**：计划卡片送顾问预审——顾问有一票否决权（有方向性异议必等人，即使已预授权）无一票批准权；预授权任务无异议才 `--provisional --advisor` 临行（否决窗内 `--cancel` 可停）；知识型受阻先问顾问再 --block；预审意见必须来自真实 consult（audit 可查），不得代笔

@@ -104,7 +104,7 @@ def unregister_hooks() -> None:
                     "read_before_edit", "prompt_intercept", "reflection_check",
                     "self_heal", "boundary_guard", "execution_valve",
                     "fail_watch", "risk_watch", "compact_notice", "stop_notify",
-                    "pre_commit_guard", "plan_bridge")))
+                    "pre_commit_guard", "plan_bridge", "agent_dispatch_guard")))
 
     for ev in list(events):
         cleaned = []

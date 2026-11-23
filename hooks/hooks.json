@@ -44,6 +44,17 @@
             "statusMessage": "regress-guard: 边界检查..."
           }
         ]
+      },
+      {
+        "matcher": "Agent|Task",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${ZCODE_PLUGIN_ROOT}/hooks/scripts/launcher.js\" agent_dispatch_guard.py",
+            "timeout": 30,
+            "statusMessage": "regress-guard: 派发口纪律注入..."
+          }
+        ]
       }
     ],
     "PostToolUse": [

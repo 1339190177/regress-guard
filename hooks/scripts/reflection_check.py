@@ -707,6 +707,35 @@ def check_context(project_dir):
     except Exception:
         pass  # 决策提醒失败不阻断反思
 
+    # 10. 子代理派发核对（批232，评审 P0-4）：近 15 分钟本会话派发过子代理——
+    #     子代理的工具调用不过任何钩子，提交与越界只能在主会话这里核对。
+    #     提醒级（不续行）：没有待处置的事项，只有「看一眼」。
+    try:
+        from journal import load_journal
+        from datetime import datetime as _dt2, timedelta as _td2
+        _cut2 = _dt2.now() - _td2(minutes=15)
+        _sid2 = (os.environ.get("CLAUDE_SESSION_ID")
+                 or os.environ.get("ZCODE_SESSION_ID") or "")
+        _n2 = 0
+        for _e2 in load_journal(project_dir)[-200:]:
+            if _e2.get("kind") != "agent_dispatch" or _e2.get("denied"):
+                continue
+            try:
+                _t2 = _dt2.fromisoformat(str(_e2.get("ts"))[:19])
+            except ValueError:
+                continue
+            if _t2 >= _cut2 and (not _sid2 or not _e2.get("session")
+                                 or _e2.get("session") == _sid2):
+                _n2 += 1
+        if _n2:
+            reminders.append(
+                f"👥 本轮派发了 {_n2} 个子代理——子代理的工具调用不过任何钩子"
+                "（提交门禁、边界守卫对它们不生效）：git status --short 对照"
+                "清单边界、git log -3 看有没有越权提交；集成与提交由你来做。",
+                "agent_dispatch")
+    except Exception:
+        pass  # 提醒是增强
+
     return reminders if reminders else None
 
 

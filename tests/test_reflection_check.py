@@ -299,3 +299,28 @@ def test_check_context_kinds_aligned(sandbox, tmp_path):
     assert rem and all(isinstance(r, str) for r in rem)
     assert len(rem.kinds) == len(rem) and "correction" in rem.kinds
     assert reflection_check.CONTINUE_KINDS == ("correction", "acute_failure")
+
+
+# ─── 批232（评审 P0-4）：子代理派发核对提醒 ─────────────────
+
+def test_agent_dispatch_reminder_is_reminder_level(sandbox, tmp_path, monkeypatch, capsys):
+    """近 15 分钟本会话派发过子代理 → 轮末给出核对提醒；提醒级（不续行）——
+    没有待处置事项，只有「看一眼」。他会话的与过期的派发不计。"""
+    now = _now_iso()
+    root, nested = _workspace(tmp_path, [
+        {"ts": now, "kind": "agent_dispatch", "session": "test-reflection",
+         "subagent_type": "Explore"},
+        {"ts": now, "kind": "agent_dispatch", "session": "sess-other",      # 他会话
+         "subagent_type": "general-purpose"},
+        {"ts": now, "kind": "agent_dispatch", "session": "test-reflection",
+         "denied": True},                                                    # 被拒的不算派发
+        {"ts": "2026-11-01T00:00:00", "kind": "agent_dispatch",
+         "session": "test-reflection"},                                      # 过期
+    ])
+    monkeypatch.setenv("ZCODE_PROJECT_DIR", str(nested))
+    code, out, err = _run_main(monkeypatch, capsys)
+    assert code == 0 and err == ""
+    ctx = json.loads(out)["additionalContext"]
+    assert "本轮派发了 1 个子代理" in ctx and "不过任何钩子" in ctx
+    rem = reflection_check.check_context(str(root))
+    assert "agent_dispatch" in rem.kinds and "agent_dispatch" not in reflection_check.CONTINUE_KINDS
