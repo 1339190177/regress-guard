@@ -23,6 +23,8 @@ ambiguities_resolved:
     ai_choice: "{{AI_DECISION}}"
     basis: "{{CODE_OR_CONVENTION_BASIS}}"
 status: planning         # planning=待批准（拦编辑）→批准后 in-progress；blocked=受阻（拦编辑，四问见 blocked 块）；cancelled=取消归档；done=收尾
+parent: ""               # 可选（v2.8.42 批245）：母计划的引用（路径或标识）。独立小批留空——
+                         # 强制填只会逼人写假的父引用；填了的由 history.py planboard 按母计划汇总
 base_head: "{{GIT_HEAD_SHORT}}"   # 创建时 git HEAD 短sha（非 git 项目留空）——批准时校验计划是否漂移
 approved:                # 批准落产物（v1.13）：批准词由 AI 转写（plan_approve.py），或人类直接填 at（产物直通）
   at: ""                 # 批准时间（空=未批准；非空=边界守卫视同已批准）

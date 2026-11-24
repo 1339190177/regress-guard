@@ -93,6 +93,19 @@ def test_template_has_impact_scope_field():
     assert "覆盖门禁检出单元" in t, "impact_scope 注释的覆盖语义丢失"
 
 
+def test_template_has_no_hardcoded_project_values():
+    """批245：模板给所有项目用，不得写死某个仓的名字。
+
+    病例：批245 给模板加 parent 字段时，顺手粘进了一行写死的 repo 值——每个
+    新项目的清单都会宣称自己属于 regress-guard，而当时没有一条测试会红。"""
+    t = open(os.path.join(ROOT, "templates", "regress-manifest.md"),
+             encoding="utf-8").read()
+    coded = [ln.split(" #", 1)[0] for ln in t.splitlines()]
+    hits = [ln.strip() for ln in coded if "regress-guard" in ln]
+    assert not hits, f"模板写死了本仓名：{hits}"
+    assert 'parent: ""' in t, "模板 parent 字段丢失（可选，默认空）"
+
+
 def test_workflow_write_discipline():
     """批154：.regress 写入防丢纪律在场（四次实证教训的纪律位锁定）。"""
     t = open(os.path.join(ROOT, "docs", "WORKFLOW.md"), encoding="utf-8").read()

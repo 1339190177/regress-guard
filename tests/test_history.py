@@ -952,3 +952,52 @@ def test_commitmsg_without_cache_omits_counts(tmp_path):
     _repo_with_manifest(tmp_path / "done", status="done")
     data = h.commitmsg(str(tmp_path / "done" / "repo" / ".regress"))
     assert "没有进行中的清单" in data["error"] and h.format_commitmsg(data) == data["error"]
+
+
+# ─── v2.8.42（批245）：母计划汇总 ──────────────────────────────────────
+# 清单是工单级合同，档位是轻重不是粒度——清单之间是平的。parent 可选。
+
+def _mf_parent(rd, mid, parent_line, status="done"):
+    _mf(rd, mid + ".md",
+        f"---\nid: {mid}\nstatus: {status}\n{parent_line}---\n# {mid}\n")
+
+
+def test_planboard_groups_children_by_parent(tmp_path):
+    rd = tmp_path / ".regress" / "manifests"
+    _mf_parent(rd, "A1", 'parent: "plans/ui.md"\n')
+    _mf_parent(rd, "A2", 'parent: "plans/ui.md"\n', status="in-progress")
+    _mf_parent(rd, "B1", 'parent: plans/api.md\n', status="planning")
+    board = h.planboard(str(tmp_path / ".regress"))
+    assert board["manifests"] == 3 and board["unparented"] == 0
+    ui = board["plans"]["plans/ui.md"]
+    assert ui["total"] == 2 and ui["by_status"] == {"done": 1, "in-progress": 1}
+    assert ui["children"] == ["A1", "A2"]
+    assert board["plans"]["plans/api.md"]["total"] == 1
+    text = h.format_planboard(str(tmp_path / ".regress"))
+    assert "带父链接 3 份" in text and "plans/ui.md：2 份（done 1、in-progress 1）" in text
+
+
+def test_planboard_counts_unparented_honestly(tmp_path):
+    """没有 parent 的清单是独立工单：如实计数，不塞进任何母计划。"""
+    rd = tmp_path / ".regress" / "manifests"
+    _mf_parent(rd, "A1", 'parent: "plans/ui.md"\n')
+    _mf_parent(rd, "C1", "")                      # 没有这个键
+    _mf_parent(rd, "C2", 'parent: ""\n')          # 值为空
+    board = h.planboard(str(tmp_path / ".regress"))
+    assert board["manifests"] == 3 and board["unparented"] == 2
+    assert list(board["plans"]) == ["plans/ui.md"] and board["plans"]["plans/ui.md"]["total"] == 1
+    assert "独立清单 2 份" in h.format_planboard(str(tmp_path / ".regress"))
+    assert h.format_planboard(str(tmp_path / "nowhere")) == "母计划汇总：缺（没有可读的清单）"
+
+
+def test_planboard_survives_bad_parent(tmp_path):
+    """parent 的值读不出、清单的 frontmatter 坏掉：汇总不崩，按能读到的算。"""
+    rd = tmp_path / ".regress" / "manifests"
+    _mf_parent(rd, "A1", 'parent: "plans/ui.md"\n')
+    _mf_parent(rd, "C1", "parent: ~\n")            # 读成 None：按没有父链接
+    _mf(rd, "broken.md", "---\nstatus: [没闭合\n---\n# 坏清单\n")
+    board = h.planboard(str(tmp_path / ".regress"))
+    assert board is not None and board["plans"]["plans/ui.md"]["total"] == 1
+    # 坏清单要么被跳过、要么被宽容的解析器读成没有父链接的独立清单——两种都不许崩
+    assert board["manifests"] in (2, 3) and "broken" not in board["plans"]
+    assert "母计划汇总" in h.format_planboard(str(tmp_path / ".regress"))

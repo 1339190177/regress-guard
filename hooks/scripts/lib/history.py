@@ -968,6 +968,58 @@ def format_commitmsg(data):
     return data["message"]
 
 
+# ─── v2.8.42（批245）母计划汇总：清单的父链接 ───────────────────────
+# 清单是工单级合同（自仓中位数四到五个文件），档位是轻重不是粒度——清单之间
+# 是平的。母计划在它上面一层：没有父链接，母计划下有几张单、各走到哪只能靠
+# 人脑维护。parent 可选：七成清单是独立小批，强制填只会逼人写一个假的父引用。
+
+def planboard(regress_dir):
+    """按 parent 汇总清单。返回 {"manifests", "unparented", "plans": {parent: {...}}}。
+
+    parent 是母计划的引用（路径或标识），原样作为键。没有 parent 或值为空的按
+    独立清单计数，不塞进任何母计划。读不出 frontmatter 的清单跳过。
+    汇总只是读数：parent 指向的文件不在版本控制里时会漂移，本读数不管它。"""
+    import glob
+    try:
+        from manifest_parser import parse_frontmatter
+    except ImportError:
+        return None
+    plans, n, unparented = {}, 0, 0
+    for path in sorted(glob.glob(os.path.join(regress_dir, "manifests", "*.md"))):
+        try:
+            data = parse_frontmatter(path) or {}
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        n += 1
+        parent = str(data.get("parent") or "").strip()
+        if not parent or parent.lower() in ("none", "null", "~", '""', "''"):
+            unparented += 1
+            continue
+        row = plans.setdefault(parent, {"total": 0, "by_status": {}, "children": []})
+        row["total"] += 1
+        status = str(data.get("status") or "?")
+        row["by_status"][status] = row["by_status"].get(status, 0) + 1
+        row["children"].append(str(data.get("id") or os.path.basename(path)))
+    return {"manifests": n, "unparented": unparented, "plans": plans}
+
+
+def format_planboard(regress_dir):
+    board = planboard(regress_dir)
+    if not board or not board["manifests"]:
+        return "母计划汇总：缺（没有可读的清单）"
+    lines = [f"母计划汇总：{board['manifests']} 份清单｜带父链接 {board['manifests'] - board['unparented']} 份"
+             f"｜独立清单 {board['unparented']} 份（没有 parent，不归属任何母计划）"]
+    for parent, row in sorted(board["plans"].items(), key=lambda kv: -kv[1]["total"]):
+        by = "、".join(f"{k} {v}" for k, v in sorted(row["by_status"].items(),
+                                                       key=lambda kv: -kv[1]))
+        lines.append(f"  {parent[:70]}：{row['total']} 份（{by}）")
+    if len(board["plans"]) > 12:
+        lines.append(f"  …共 {len(board['plans'])} 份母计划，只列前 12 份")
+    return "\n".join(lines[:14])
+
+
 def format_signals(regress_dir, days=30):
     from gate_registry import HINTS
     g = gate_signals(regress_dir)
@@ -1508,6 +1560,9 @@ if __name__ == "__main__":
         # 批243：按进行中的清单与测试缓存拼一条可用的提交信息
         import sys as _sys
         print(format_commitmsg(commitmsg(regress_dir, _sys.argv[3] if len(_sys.argv) > 3 else None)))
+    elif cmd == "planboard":
+        # 批245：母计划汇总——带父链接的清单按母计划归类，独立清单如实计数
+        print(format_planboard(regress_dir))
     if cmd == "summary":
         s = summarize(regress_dir)
         print(json.dumps(s, ensure_ascii=False, indent=2))

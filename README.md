@@ -174,6 +174,15 @@ changes until you `/regress-init`). Once a manifest is active:
   bound to the repo); an agent trying to run that grant command through
   the Bash tool is refused, token or not. `docker rm`, `npm rm` and
   `git rm` are no longer mistaken for writes to project files.
+- **Plans link to their issues**: a manifest may name its parent plan
+  (`parent`, optional); `history.py planboard` rolls up how many issues
+  sit under each plan and where each one stands, and counts issues with
+  no parent as standalone instead of filing them somewhere. A dispatch
+  hands the subagent a small acceptance header — up to three criteria of
+  the in-progress manifest whose files the task mentions, marked as a
+  boundary rather than the task; a manifest with no usable criterion
+  contributes nothing. `docs/loops.md` is a one-page inventory of every
+  loop in the plugin and where each positive one saturates.
 
 Note on `RG_*` env switches: hooks registered via `launcher.js` run in a
 **sanitized environment** (v1.69) — `RG_*`/`WECOM_*`/`GIT_*` variables set
@@ -242,7 +251,7 @@ MIT. Third-party: none at runtime (stdlib only).
 
 **实况（由 gen_reference.py 生成，勿手改本区）**
 
-- 命令：16 个 · hook 注册：12 个事件条目 · 测试函数：1301 个
+- 命令：16 个 · hook 注册：12 个事件条目 · 测试函数：1312 个
 
 | 命令 | 说明 |
 |---|---|

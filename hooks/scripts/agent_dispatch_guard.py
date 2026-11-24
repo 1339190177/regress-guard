@@ -25,6 +25,7 @@ hookSpecificOutput.updatedInput 改写的 prompt 子代理真的收到（探针�
 """
 import json
 import os
+import re
 import sys
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -101,8 +102,120 @@ def collect_boundaries(project_dir, my_ids):
     return rows, gated, len(mfs)
 
 
-def build_discipline(rows, gated):
-    """派发纪律头。条款 4 按有无活跃清单切换；待批准或受阻时追加停手提醒。"""
+ACC_MAX_PLANS = 2      # 验收小头最多覆盖几份清单
+ACC_MAX_ROWS = 3        # 每份清单注入的验收行上限
+ACC_ROW_CHARS = 240     # 单行上限——验收行自带验证命令，截断要让人看得出
+ACC_MAX_CHARS = 1200    # 验收小头整段上限
+
+
+def _path_tokens(text):
+    """任务说明里像文件路径的词（含斜杠或带扩展名）——用来判断哪份清单与本任务
+    相关。行号后缀（file.py:120）剥掉，否则永远对不上边界文件。"""
+    out = []
+    for t in str(text or "").split():
+        t = re.sub(r":\d+(?:-\d+)?$", "", t.strip("`'\"(),;:，。")).rstrip(".")
+        if len(t) > 2 and ("/" in t or re.search(r"\.\w{1,5}$", t)):
+            out.append(t.replace(os.sep, "/"))
+    return out
+
+
+def _related(tokens, files):
+    """任务说明提到的词是否落在清单的边界文件上：相等、任一侧是另一侧的
+    路径前缀即算；通配与目录按它通配符之前的目录前缀比。"""
+    for f in files:
+        f = str(f).replace(os.sep, "/").strip()
+        if not f:
+            continue
+        stem = f.split("*", 1)[0].rstrip("/")     # 通配按它的目录前缀比
+        for tok in tokens:
+            if tok == f or tok == stem or f.endswith("/" + tok) or tok.endswith("/" + f) \
+                    or (stem and tok.startswith(stem + "/")):
+                return True
+    return False
+
+
+def _clip_row(row):
+    """验收行过长时截中段：判据留头、验证命令留尾——半截的验证命令比不给更坏。"""
+    if len(row) <= ACC_ROW_CHARS:
+        return row
+    cut = row.rfind("（验：")
+    tail = row[cut:] if 0 <= cut < len(row) else ""
+    if not tail or len(tail) > ACC_ROW_CHARS // 2:
+        return row[:ACC_ROW_CHARS - 1] + "…"
+    return row[:ACC_ROW_CHARS - len(tail) - 1] + "…" + tail
+
+
+def acceptance_header(project_dir, my_ids, prompt):
+    """给子代理的验收小头（v2.8.42 批245）：本会话进行中清单的验收行。
+
+    子代理内部不过任何钩子——它手里唯一能自证的东西就是这些判据。但注入的是
+    边界不是任务（顾问预审：派发口的任务说明最容易变成新的噪声源）：
+      - 清单范围与归属跟边界清单同口径：祖先链上各 .regress 根取并集；
+        他会话的清单不注入；
+      - 只注入与任务说明提到的文件相关的那份清单；任务说明没提文件且只有
+        一份进行中清单时才注入它；其余只列清单号一行；
+      - 每份清单至多三条验收行（没勾的在前——欠着的才是子代理该对齐的），
+        去重，单行与整段封顶，并写明「验收行是边界不是任务目标」。
+    读不出、解析失败一律返回空串；一条能用的判据都没有时不出空壳标题。"""
+    try:
+        import boundary_guard as bg
+        from manifest_parser import ears_extract
+        cands, seen = [], set()
+        for root in bg.collect_project_dirs(project_dir) or [project_dir]:
+            for mf in bg.active_manifests(root):
+                if mf in seen:
+                    continue
+                seen.add(mf)
+                try:
+                    patterns, exact, mid, status, _appr = bg.parse_boundary(mf)
+                    sid = bg._manifest_session(mf)
+                except Exception:
+                    continue            # 单份清单读不出不拖累其余（劝导层）
+                if status not in ("in-progress", "verifying"):
+                    continue
+                if sid and sid not in my_ids:
+                    continue            # 他会话的清单
+                _present, rows = ears_extract(mf)
+                cands.append({"id": mid or os.path.basename(mf),
+                              "files": sorted(set(exact) | set(patterns)),
+                              "rows": [str(r) for r in rows]})
+        if not cands:
+            return ""
+        tokens = _path_tokens(prompt)
+        chosen = [c for c in cands if _related(tokens, c["files"])]
+        if not chosen and len(cands) == 1 and not tokens:
+            chosen = cands
+        lines = []
+        if not chosen:
+            ids = "、".join(c["id"] for c in cands[:6])
+            return (f"6. 本会话进行中的清单：{ids}——任务说明没提到它们的文件，这里不注入验收行；"
+                    "需要判据就自己去读清单。")
+        for n, c in enumerate(chosen[:ACC_MAX_PLANS], start=6):
+            picked, seen_row = [], set()
+            for r in sorted(c["rows"], key=lambda r: "✅" in r):
+                key = r.strip()
+                if not key or key in seen_row or "{{" in key:
+                    continue
+                seen_row.add(key)
+                picked.append(_clip_row(key))
+                if len(picked) >= ACC_MAX_ROWS:
+                    break
+            if not picked:
+                continue            # 一条能用的判据都没有：不出空壳标题
+            owed = sum(1 for r in c["rows"] if "✅" not in r)
+            lines.append(f"{n}. 验收边界（{c['id']}）：验收行是边界不是任务目标，"
+                         "与任务说明冲突时以清单为准。")
+            lines += [f"   - {p}" for p in picked]
+            if owed > ACC_MAX_ROWS:
+                lines.append(f"   …另有 {owed - ACC_MAX_ROWS} 条未验，需要时读清单")
+        return "\n".join(lines)[:ACC_MAX_CHARS] if lines else ""
+    except Exception:
+        return ""
+
+
+def build_discipline(rows, gated, extra=""):
+    """派发纪律头。条款 4 按有无活跃清单切换；待批准或受阻时追加停手提醒。
+    extra 是追加在末尾的附加段（验收小头，批245），没有就不占行。"""
     if rows:
         clause = ("4. 文件边界——只改归属为「本会话」且状态为进行中\n"
                   "   （in-progress/verifying）的清单边界内的文件；标为「他会话」\n"
@@ -114,7 +227,7 @@ def build_discipline(rows, gated):
                        "   在报告里说明。")
     else:
         clause = "4. 写文件只限任务明确要求的位置；任务没让你写，就不要写。"
-    return (
+    head = (
         f"{HEADER}\n"
         "子代理的工具调用不过任何钩子：宿主不对它触发边界守卫、执行阀、\n"
         "提交门禁、先读后改。下列各条没有机器兜底，全靠你遵守——违反\n"
@@ -126,6 +239,9 @@ def build_discipline(rows, gated):
         "     项目外 rm -rf 等）。\n"
         f"  {clause}\n"
         "  5. 越界、拿不准、被卡住：停下来，在最终报告里写明，不要绕。\n")
+    if extra:
+        head += extra + "\n"
+    return head
 
 
 def build_updated_input(ti, header):
@@ -205,7 +321,8 @@ def main():
             file=sys.stderr)
         sys.exit(2)
 
-    header = build_discipline(rows, gated)
+    extra = acceptance_header(project_dir, my_ids, str(ti.get("prompt") or ""))
+    header = build_discipline(rows, gated, extra)
     try:
         from journal import journal_append
         journal_append("agent_dispatch", start_dir=project_dir, **fossil)

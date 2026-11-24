@@ -78,6 +78,155 @@ def _prompt(out):
     return out["hookSpecificOutput"]["updatedInput"]["prompt"]
 
 
+# ─── v2.8.42（批245）：派发口注入验收小头 ──────────────────────────────
+# 子代理内部不过任何钩子——它手里唯一能自证的东西就是验收行。但注入的是边界
+# 不是任务（顾问预审：派发口的任务说明最容易变成新的噪声源）。
+
+_R9 = ('id: R9\nstatus: in-progress\nsession: %s\n'
+       'planned_changes:\n  - {id: F1, file: "src/pay.py"}\n') % OWNER
+_ROWS = [
+    "- When 调用支付，则 返回 200（验：pytest tests/test_pay.py -q）",
+    "- When 金额为负，则 拒绝（验：pytest tests/test_pay.py -q -k negative）",
+    "- When 重复提交，则 幂等（验：pytest tests/test_pay.py -q -k idem）",
+    "- When 第四条，则 结果四（验：echo 4）",
+    "- When 第五条，则 结果五（验：echo 5）",
+]
+
+
+def _with_body(path, frontmatter, rows):
+    body = "\n## 验收标准（EARS）\n\n" + "\n".join(rows) + "\n" if rows else ""
+    path.write_text("---\n" + frontmatter + "---\n\n# 正文\n" + body, encoding="utf-8")
+
+
+def _injected(result, original):
+    """_run 返回 (退出码, 输出, stderr)；取出纪律头（总长减去尾部原样的任务说明）。"""
+    text = _prompt(result[1])
+    assert text.endswith(original), "原任务说明逐字保留在尾部"
+    return text[:len(text) - len(original)]
+
+
+def test_dispatch_injects_acceptance_rows(tmp_path):
+    """任务说明提到了清单里的文件：注入该清单的验收行（至多三条），并写明
+    验收行是边界不是任务目标。"""
+    p = _project(tmp_path)
+    _with_body(p / ".regress" / "manifests" / "R9.md", _R9, _ROWS)
+    original = "改一下 src/pay.py 的重试逻辑，只动这一处"
+    head = _injected(_run(p, _payload(original)), original)
+    assert "验收边界（R9）" in head and "验收行是边界不是任务目标" in head
+    assert "与任务说明冲突时以清单为准" in head
+    for row in _ROWS[:3]:
+        assert row in head, row
+    assert _ROWS[3] not in head and "另有 2 条" in head
+    assert sum(1 for ln in head.splitlines() if ln.startswith("   - When")) == 3
+    assert "验：pytest" in head, "验收行自带验证命令"
+
+
+def test_dispatch_injects_nothing_without_rows_or_for_foreign_manifests(tmp_path):
+    """没有验收行不注入空壳；他会话的清单不注入；任务说明没提文件且有多份清单时只列清单号。"""
+    original = "看看 src/pay.py 怎么改"
+    p = _project(tmp_path)
+    _with_body(p / ".regress" / "manifests" / "R9.md", _R9, [])
+    head = _injected(_run(p, _payload(original)), original)
+    assert "验收边界" not in head and "R9" in head, "边界清单里照常列出它"
+
+    foreign = _project(tmp_path / "foreign")
+    _with_body(foreign / ".regress" / "manifests" / "R9.md",
+               _R9.replace(OWNER, "sess-someone-else"), _ROWS)
+    head = _injected(_run(foreign, _payload(original)), original)
+    assert "验收边界" not in head and "返回 200" not in head, "他会话的判据不给子代理"
+
+    two = _project(tmp_path / "two")
+    _with_body(two / ".regress" / "manifests" / "R9.md", _R9, _ROWS)
+    _with_body(two / ".regress" / "manifests" / "R10.md",
+               _R9.replace("R9", "R10").replace("src/pay.py", "src/cart.py"), _ROWS[:1])
+    head = _injected(_run(two, _payload("总结一下现状")), "总结一下现状")
+    assert "验收边界" not in head and "本会话进行中的清单：" in head
+    assert "R9" in head and "R10" in head
+    head = _injected(_run(two, _payload("总结一下 src/cart.py")), "总结一下 src/cart.py")
+    assert "验收边界（R10）" in head and "验收边界（R9）" not in head
+
+
+def test_dispatch_injection_is_bounded(tmp_path):
+    """验收行很多很长：每份清单至多三条、整段封顶，任务说明不被挤出去。"""
+    p = _project(tmp_path)
+    rows = [f"- When 第{i}种情形并且这一行写得非常长非常长非常长非常长非常长非常长非常长，"
+            f"则 结果{i}（验：echo {i}）" for i in range(40)]
+    _with_body(p / ".regress" / "manifests" / "R9.md", _R9, rows + rows[:3])   # 含重复行
+    original = "改 src/pay.py"
+    head = _injected(_run(p, _payload(original)), original)
+    assert sum(1 for ln in head.splitlines() if ln.startswith("   - When")) == 3
+    assert "另有" in head and len(head) < 2600, len(head)
+    # 解析不了的清单不拖累派发：守卫照样输出纪律头
+    (p / ".regress" / "manifests" / "broken.md").write_text("---\nstatus: [没闭合\n---\n", encoding="utf-8")
+    assert _prompt(_run(p, _payload(original))[1]).endswith(original)
+
+
+def test_dispatch_long_row_keeps_its_verify_command(tmp_path):
+    """验收行很长：截中段——判据留头、验证命令留尾，并让人看得出截过。
+    半截的验证命令比不给更坏：子代理照着跑会得到一个与判据无关的结果。"""
+    p = _project(tmp_path)
+    tail = "（验：pytest tests/test_pay.py -q -k slow_case）"
+    _with_body(p / ".regress" / "manifests" / "R9.md", _R9,
+               ["- When " + "很长的判据" * 40 + "，则 结果" + tail])
+    head = _injected(_run(p, _payload("改 src/pay.py")), "改 src/pay.py")
+    (line,) = [ln for ln in head.splitlines() if ln.startswith("   - When")]
+    assert "…" in line and len(line) <= len("   - ") + 240
+    assert line.endswith(tail) and "slow_case" in line
+    assert line.startswith("   - When 很长的判据")
+
+
+def test_dispatch_offers_unverified_rows_first(tmp_path):
+    """勾过的验收行是主会话验过的：欠着的排前面，「另有」只数没勾的。"""
+    p = _project(tmp_path)
+    mf = p / ".regress" / "manifests" / "R9.md"
+    original = "改 src/pay.py"
+
+    def offered(rows):
+        _with_body(mf, _R9, rows)
+        head = _injected(_run(p, _payload(original)), original)
+        return ([ln for ln in head.splitlines() if ln.startswith("   - When")], head)
+
+    lines, head = offered([r + " ✅" for r in _ROWS[:2]] + _ROWS[2:])
+    assert len(lines) == 3 and all(owed in ln for owed, ln in zip(_ROWS[2:], lines))
+    assert not any("✅" in ln for ln in lines) and "另有" not in head, "欠的正好三条"
+    lines, head = offered([_ROWS[0] + " ✅"] + _ROWS[1:])
+    assert all(owed in ln for owed, ln in zip(_ROWS[1:4], lines)) and "另有 1 条未验" in head
+
+
+def test_dispatch_matches_line_refs_and_directory_boundaries(tmp_path):
+    """任务说明带行号（src/pay.py:120）、边界是目录通配：都算提到了清单的文件。"""
+    p = _project(tmp_path)
+    _with_body(p / ".regress" / "manifests" / "R9.md", _R9, _ROWS)
+    original = "看看 src/pay.py:120 附近的重试。"
+    head = _injected(_run(p, _payload(original)), original)
+    assert "验收边界（R9）" in head
+
+    globbed = _project(tmp_path / "glob")
+    fm = ('id: R9\nstatus: in-progress\nsession: %s\nboundary:\n  include:\n'
+          '  - src/pay/*.py\n') % OWNER
+    _with_body(globbed / ".regress" / "manifests" / "R9.md", fm, _ROWS)
+    original = "改 src/pay/retry.py 的退避"
+    head = _injected(_run(globbed, _payload(original)), original)
+    assert "验收边界（R9）" in head
+    # 同名前缀不算：src/pay.py 不在 src/pay/ 目录里
+    head = _injected(_run(globbed, _payload("看看 src/pay.py")), "看看 src/pay.py")
+    assert "验收边界" not in head
+
+
+def test_dispatch_finds_manifests_on_ancestor_roots(tmp_path):
+    """双层布局（子仓一层、主仓一层各一份 .regress）：验收小头的清单范围与
+    边界清单同口径——祖先链上各 .regress 根取并集。只看最近一层会漏掉主仓
+    那份写了验收行的清单，而边界清单里列得出它：子代理被告知的边界与拿到的
+    判据就对不上了。"""
+    top = tmp_path / "main"
+    sub = _project(tmp_path / "main" / "pkg", [("R1.md", _R1)])     # 最近一层，没有验收行
+    (top / ".regress" / "manifests").mkdir(parents=True)
+    _with_body(top / ".regress" / "manifests" / "R9.md", _R9, _ROWS)
+    original = "改一下 src/pay.py 的重试逻辑"
+    head = _injected(_run(sub, _payload(original)), original)
+    assert "验收边界（R9）" in head and "返回 200" in head
+
+
 # ─── 注入：原 prompt 保留、形态正确 ───────────────────────
 
 def test_dispatch_rewrites_prompt_and_keeps_original(tmp_path):
