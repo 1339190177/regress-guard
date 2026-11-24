@@ -295,7 +295,30 @@ def load_conf(project_dir):
     return merged
 
 
-def notify(project_dir, event, title, body="", source_id="", coalesce_key=""):
+def _verdict_asked(cfg, pname, event, gate_class, key):
+    """这条决策推送要不要向人请求裁决（v2.8.38 批241）。
+
+    全机 76 天推送 1718 次、人工裁决 40 条、未决 797 条：每条决策推送都请求
+    裁决，人面对的是一份不可能清完的账。现在只有——实质/安全类的拦截、批准、
+    受阻、收尾、感官——照旧请求；形式与卫生类的拦截按比率抽样（config
+    notify.verdict_sample_rate，默认两成）。抽中与否由「项目 + 指纹」的哈希决定，
+    同一个决策点每次看都是同一个结论。来源不明的拦截（没带类别）照旧问。
+
+    抽样只降低打扰，不降低盲区：没被请求的记录照样入账，人带号回「误报」照样
+    回流（事后申诉），盲区审计动词定期抽几条给人看——都在 pending.py 里。"""
+    if event != "blocked" or gate_class not in ("form", "hygiene"):
+        return True
+    try:
+        rate = float(cfg.get("verdict_sample_rate", 0.2))
+    except (TypeError, ValueError):
+        rate = 0.2
+    rate = min(max(rate, 0.0), 1.0)
+    import hashlib as _h
+    bucket = int(_h.sha1(f"{pname}\x00{key}".encode("utf-8")).hexdigest()[:12], 16) % 10000
+    return bucket < rate * 10000
+
+
+def notify(project_dir, event, title, body="", source_id="", coalesce_key="", gate_class=""):
     """发通知（best-effort）。返回实际执行的通道数。
 
     格式统一在层内注入（v1.31.2，用户令"应含项目名/任务名/时间"）：
@@ -362,9 +385,16 @@ def notify(project_dir, event, title, body="", source_id="", coalesce_key=""):
                 pass
         # 预分配待决号进正文（v1.34）：人类裁决时对着号说话，agent 记 pending。
         # 台账记决策不记送达——决策点真实存在（计划在等批准），通道失败也留账。
+        # v2.8.38 批241：请求裁决与否分层——没被请求的入账但不带「回有用/误报」，
+        # 推送正文保持干净。
         try:
             from pending import add as _padd
-            body += f"\n〔待决#{_padd(pname, event, title, ref=source_id, fp=fp)}〕处理后回「有用/误报/忽略」"
+            _key = fp or __import__("hashlib").sha1(
+                title.encode("utf-8", "ignore")).hexdigest()[:8]
+            _ask = _verdict_asked(cfg, pname, event, gate_class, _key)
+            _nid = _padd(pname, event, title, ref=source_id, fp=fp, requested=_ask)
+            if _ask:
+                body += f"\n〔待决#{_nid}〕处理后回「有用/误报/忽略」"
         except Exception:
             pass
     if body:
@@ -457,9 +487,21 @@ def _stats():
     from pending import stats as _pstats
     s = _pstats()
     fp = "—" if s["fp_rate"] is None else f"{s['fp_rate']:.0%}"
+    # v2.8.38 批241：误报率带 95% 区间；未请求、过期、旧口径存量分开列——
+    # 40 条裁决 0 误报的 95% 上界约 7%，不给区间会被读成「零」
+    if s.get("fp_interval") and s["fp_interval"][0] is not None:
+        fp += f"（95% 区间 {s['fp_interval'][0]:.1%}–{s['fp_interval'][1]:.1%}，n={s['fp_decided']}）"
     print(f"待决闭环：未决 {s['pending']}（最老 {s['oldest_pending'] or '—'}）｜"
           f"裁决 有用{s['resolved']['useful']}/误报{s['resolved']['fp']}/"
           f"忽略{s['resolved']['ignored']}｜误报率 {fp}")
+    print(f"未请求 {s.get('unrequested', 0)} 条（事后申诉 {s.get('appealed', 0)}）｜"
+          f"过期 {s.get('expired', 0)} 条｜旧口径存量未决 {s.get('legacy_pending', 0)} 条")
+    if s.get("fixture_junk"):
+        print(f"另有 {s['fixture_junk']} 条是 held-out 场景泄漏的测试垃圾（不是人欠的账）——"
+              "python3 pending.py purge 可显式结成忽略")
+    if s.get("blind_spot"):
+        print("⚠️ 盲区：未请求的很多、申诉为零——被静默的拦截里有没有误报没人知道；"
+              "跑 python3 pending.py audit 抽几条看")
     if s.get("merged"):
         print(f"blocked 折叠：{s['merged']} 次（同键 30 分钟窗口内降噪）")
     if s.get("auto_resolved"):

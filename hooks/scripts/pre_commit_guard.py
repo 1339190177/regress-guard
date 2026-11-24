@@ -112,6 +112,11 @@ def record(rd, event, manifest_id="", **details):
     # 规则在 on 模式下改记 commit_warned（没拦就不算拦截），并发一张放行牌给
     # 紧随其后的 emit_block；shadow 模式只加标记。判定自身任何异常都按不动作处理。
     if event == "commit_blocked" and details.get("reason"):
+        # 批241：把拦截原因留给紧随其后的推送——裁决请求按登记类别分层
+        try:
+            _NOTIFY_STATE["reason"] = str(details["reason"])
+        except Exception:
+            pass
         try:
             from gate_dormancy import note_block
             if note_block(rd, str(details["reason"]), details, manifest_id):
@@ -304,10 +309,18 @@ def emit_block(msg, reason_key=""):
     if _NOTIFY_STATE["project_dir"] and not os.environ.get("RG_NO_NOTIFY"):
         try:
             from notify import notify as _notify
+            # 批241：裁决请求按登记类别分层（安全类必问、形式与卫生类抽样）
+            _gk = ""
+            try:
+                from gate_registry import gate_meta
+                _gk = gate_meta(_NOTIFY_STATE.get("reason")).get("klass") or ""
+            except Exception:
+                _gk = ""
             _notify(_NOTIFY_STATE["project_dir"], "blocked",
                     f"⛔ 提交被拦 {_NOTIFY_STATE['manifest_id']}".replace("  ", " "),
                     msg.split("\n")[0][:100],
-                    source_id=_NOTIFY_STATE["manifest_id"])  # v1.38：合并键/自动回流的 ref
+                    source_id=_NOTIFY_STATE["manifest_id"],  # v1.38：合并键/自动回流的 ref
+                    gate_class=_gk)
         except Exception:
             pass  # 推送是增强不是依赖
     print(f"REGRESS-GUARD: {msg}{_recall_hint(reason_key, msg)}", file=sys.stderr)
@@ -1645,9 +1658,13 @@ def main():
             pass
         for fp in human_fps:
             vid = fp.get("id", "?")
+            # 批241：读数必须写明「通过」。此前只看化石在不在——人回「不通过」
+            # 同样能过门禁；缺结果字段的行也不默认通过（顾问预审：隔离而不是猜）。
             has = any(e.get("kind") == "human_check"
                       and e.get("manifest_id") == manifest_id
-                      and e.get("vid") == vid for e in jevents)
+                      and e.get("vid") == vid
+                      and str(e.get("result") or "").lower() == "pass"
+                      for e in jevents)
             record(regress_dir, "fragile_verify", manifest_id, vid=vid, ok=has)
             if not has:
                 verify_failed.append(

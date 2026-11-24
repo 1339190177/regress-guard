@@ -100,6 +100,30 @@ def _mk_sub(root, name, files):
     return p
 
 
+def _scenario_env(project, env_extra=None):
+    """场景进程的环境：剥离会话变量、钉项目目录，并且**强制隔离推送与台账**。
+
+    批241 的标本：这里的场景项目（h1…h9）是假项目，它们触发的「提交被拦」却是
+    真推送。此前环境原样继承——单测里有夹具兜着，但提交门禁是在钩子的洁净环境
+    里调用本脚本的，那个环境里没有任何隔离变量：每提交一次触及 hooks 的变更，
+    就向真实企业微信推 7 条「【h8】⛔ 提交被拦 R1」（发送台账累计 746 条），并往
+    真实待决台账写同样的条数（台账里 595 条）。隔离写在这里而不是靠调用方：
+    谁调用都该隔离。场景断言的是退出码与 stderr，没有任何场景依赖推送。"""
+    env = dict(os.environ)
+    env.pop("CLAUDE_SESSION_ID", None)
+    env.pop("ZCODE_SESSION_ID", None)
+    env["CLAUDE_PROJECT_DIR"] = str(project)
+    env.update(env_extra or {})
+    env["RG_NO_NOTIFY"] = "1"
+    env.setdefault("RG_PENDING_LEDGER", os.path.join(tempfile.gettempdir(),
+                                                     "rg-heldout-pending.jsonl"))
+    env.setdefault("RG_SEND_LEDGER", os.path.join(tempfile.gettempdir(),
+                                                  "rg-heldout-send.log"))
+    env.setdefault("RG_MACHINE_NOTIFY", os.path.join(tempfile.gettempdir(),
+                                                     "rg-heldout-no-machine-conf.json"))
+    return env
+
+
 def _sh(script, command, project, argv=None, env_extra=None, payload=None,
         raw=None):
     """run_guard 契约：JSON stdin、剥离会话变量、钉 PROJECT_DIR。
@@ -108,11 +132,7 @@ def _sh(script, command, project, argv=None, env_extra=None, payload=None,
     （stdin 的 tool_input 覆写——Edit/Write 形态场景用）。
     批135 扩：raw——整条 stdin 原文（非 dict/畸形 JSON 的 fail-closed 场景，
     _sh 自建的 dict 载荷表达不了形态破坏）。"""
-    env = dict(os.environ)
-    env.pop("CLAUDE_SESSION_ID", None)
-    env.pop("ZCODE_SESSION_ID", None)
-    env["CLAUDE_PROJECT_DIR"] = str(project)
-    env.update(env_extra or {})
+    env = _scenario_env(project, env_extra)
     if raw is not None:
         inp = raw
     else:

@@ -246,6 +246,23 @@ def _already_journaled(kind, mid, manifest_dir):
     return False
 
 
+ADVISOR_VERDICTS = ("no_objection", "objection", "unavailable")
+
+
+def _advisor_verdict(mid, manifest_dir):
+    """该清单最新一条预审化石的 verdict，归一成小写；没有化石返回空串。
+
+    原样返回不在枚举里的值（自由文本）——调用方据此拒绝，并把原值说给调用者听。"""
+    project_dir = journal._find_project_dir(manifest_dir)
+    if not project_dir:
+        return ""
+    verdict = ""
+    for e in load_journal(project_dir):
+        if e.get("kind") == "plan_advisor_review" and e.get("manifest_id") == mid:
+            verdict = str(e.get("verdict") or "").strip().lower()
+    return verdict
+
+
 def _ears_display(manifest_path, tier):
     """批152 判据批准位：M/L 的 EARS 判据段（判据前置——随计划整体批准
     从未被单独过目的四对策残差兑现）。返回 (段文本, 判据行数)；S 档返回
@@ -359,6 +376,20 @@ def main():
                   "先跑 /regress-plan 步骤 5a：consult 后 journal.py . add "
                   "plan_advisor_review '{\"manifest_id\":\"..\",\"verdict\":\"..\",\"summary\":\"..\"}'"
                   "（防代笔：预审必须留下可审计的痕迹）", file=sys.stderr)
+            return 1
+        # v2.8.38 批241：临行只认枚举内的「无方向性异议」。此前只看化石在不在——
+        # 136 条预审化石的 verdict 是自由文本，数不出否决了几次；一条写着异议的
+        # 化石同样能放行临行。自由文本的旧化石不放行：重新预审一次的代价比临行一个
+        # 有方向性异议的计划小得多。
+        _v = _advisor_verdict(mid, mdir)
+        if _v != "no_objection":
+            _why = {
+                "objection": "顾问有方向性异议——预授权任务也必须停下等人（顾问有一票否决权）",
+                "unavailable": "顾问不可用——否决网不在场，临行不能替人放行；重试 consult 或等人类批准",
+            }.get(_v, "verdict 不在枚举里（自由文本）——重新预审，verdict 只能是 "
+                 "no_objection / objection / unavailable")
+            print(f"plan_approve: 临行被拒——预审化石的 verdict 是「{_v or '（缺失）'}」。{_why}。",
+                  file=sys.stderr)
             return 1
         # 批210 复活闸：同边界内容有取消先例→挡道（--force-revive 显式复活留痕）
         precedents = _revive_guard(path, mdir)

@@ -38,10 +38,12 @@ grep -l "status: planning\|status: verifying" .regress/manifests/*.md 2>/dev/nul
   [ $age -gt 30 ] && echo "⏰ $(basename $f) 已搁置 ${age} 天"
 done; true
 
-# 7. 推送闭环（v1.34）：送达率/待决未决/误报率——告警从广播到可度量可校准
+# 7. 推送闭环（v1.34）：送达率/待决未决/误报率与 95% 区间/未请求/过期——告警从广播到可度量可校准
+#    （批241：未请求的、过期的、机器自动回流的不进误报率的分母；「⚠️ 盲区」一行出现时跑第 18 步）
 python3 "<插件路径>/hooks/scripts/lib/notify.py" stats
 
-# 8. 待决裁决：人类说「有用/误报/忽略」后由 agent 记账（对号，见推送正文〔待决#N〕）
+# 8. 待决裁决（批241）：人类在对话里回「有用/误报/忽略」可带待决号，入口钩子直接回流；
+#    这里只看还在等裁决的（没被抽中请求的不在内）。感官终验回「V3 通过 / V3 不通过」同样入档
 python3 "<插件路径>/hooks/scripts/lib/pending.py" list --pending
 
 # 9. 块消息有效性（v1.47 影子采集，GEPA 评分环）：拦截消息即提示词——
@@ -82,6 +84,16 @@ python3 "<插件路径>/hooks/scripts/lib/history.py" .regress friction
 #     空转」，这一行答「现在有没有在验」（标本：真实项目 T 根 594 次零测试放行，
 #     一个多月没人发现）。样本不足时不下结论，不等于开路
 python3 "<插件路径>/hooks/scripts/lib/history.py" .regress loophealth
+
+# 18. 待决台账的盲区审计与过期清理（批241）：没被抽中请求裁决的记录里随机挑五条给人看
+#     （按周为种子，同一周是同一批）；被请求超过 30 天没人裁的记为过期（第四种结局，不进有用
+#     也不进误报；旧口径的存量不带 --include-legacy 不动）。抽样只降低打扰不降低盲区——
+#     形式与卫生类恰是误报高发区，这一步是给被静默的那部分留的眼睛
+python3 "<插件路径>/hooks/scripts/lib/pending.py" audit --k 5
+python3 "<插件路径>/hooks/scripts/lib/pending.py" expire
+#     读数里「另有 N 条是 held-out 场景泄漏的测试垃圾」：那些不是人欠的账（批241 堵住了
+#     泄漏）。要清掉显式跑下面这条——台账只增，批量改写历史记录应当是人点头的动作
+python3 "<插件路径>/hooks/scripts/lib/pending.py" purge
 ```
 
 ## 输出格式

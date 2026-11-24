@@ -144,6 +144,14 @@ changes until you `/regress-init`). Once a manifest is active:
   at all (`lib/redproof.py` pairs each new test against the code before
   its commit, in a network-less sandbox, and flags tests that pass both
   ways yet assert nothing).
+- **The human's input channels actually work now**: only safety-class
+  blocks (and a 20% sample of form/hygiene ones) ask for a verdict — any
+  record can still be appealed by id, unasked ones are audited at random,
+  and unanswered requests expire as a fourth outcome instead of silently
+  counting; the false-positive rate comes with a 95% interval. Replying
+  just "误报 #12" or "V3 通过" in the conversation resolves the pending
+  verdict or records a sensory reading, and the gate now requires that
+  sensory fossil to say *pass*.
 
 Note on `RG_*` env switches: hooks registered via `launcher.js` run in a
 **sanitized environment** (v1.69) — `RG_*`/`WECOM_*`/`GIT_*` variables set
@@ -212,7 +220,7 @@ MIT. Third-party: none at runtime (stdlib only).
 
 **实况（由 gen_reference.py 生成，勿手改本区）**
 
-- 命令：16 个 · hook 注册：12 个事件条目 · 测试函数：1250 个
+- 命令：16 个 · hook 注册：12 个事件条目 · 测试函数：1268 个
 
 | 命令 | 说明 |
 |---|---|

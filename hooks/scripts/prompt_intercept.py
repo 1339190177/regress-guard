@@ -553,6 +553,130 @@ def _find_regress_dir(start):
     return None
 
 
+_VERDICT_REPLY_RE = re.compile(
+    r"^\s*(?:待决\s*)?#?\s*(\d{1,6})?\s*[:：]?\s*(有用|误报|忽略)"
+    r"(?:\s*(?:待决\s*)?#?\s*(\d{1,6}))?\s*[了吧啊。.!！~]*\s*$")
+_SENSORY_REPLY_RES = (
+    re.compile(r"^\s*([Vv]\w+)\s*(不通过|没通过|不过|通过)\s*[。.!！]*\s*$"),
+    re.compile(r"^\s*(不通过|没通过|不过|通过)\s*[:：]?\s*([Vv]\w+)\s*[。.!！]*\s*$"),
+)
+_REPLY_TTL_S = 30 * 60      # 不带号回一个词：只在最近一条这么新时才结
+_SENSORY_PASS = ("通过",)
+
+
+def _project_aliases(project_dir):
+    """待决台账里记的项目名可能取自本目录，也可能取自带着 .regress 的祖先目录
+    （嵌套布局下门禁的推送用后者）。把祖先链上每一层的目录名与配置名都算上。"""
+    names = set()
+    d = project_dir
+    for _ in range(10):
+        names.add(os.path.basename(os.path.abspath(d)))
+        try:
+            from notify import load_conf
+            cfg_name = load_conf(d).get("name")
+            if cfg_name:
+                names.add(str(cfg_name))
+        except Exception:
+            pass
+        parent = os.path.dirname(d)
+        if parent == d:
+            break
+        d = parent
+    names.discard("")
+    return names
+
+
+def _verdict_reply(m, pid_text, project_dir):
+    """裁决词回流。带号：那条记录无论有没有被请求都结（事后申诉通道）；
+    不带号：只结本项目最近一条被请求的，且必须还在时限内——隔了很久再回一个词，
+    人心里想的可能是另一条。"""
+    from pending import _load, newest_requested_open, resolve
+    zh = {"有用": "useful", "误报": "fp", "忽略": "ignored"}
+    outcome = zh[m.group(2)]
+    adds, resolves = _load()
+    pid = int(pid_text) if pid_text else None
+    if pid:
+        pid = int(pid)
+        rec = adds.get(pid)
+        if not rec:
+            return f"待决#{pid} 不存在——没有改动任何记录。"
+        if pid in resolves:
+            done = resolves[pid].get("outcome")
+            return (f"待决#{pid} 已经结过了（结局：{done}）——没有改动。"
+                    "要改判请带号重新回复，以最后一次为准。" if done in zh.values() else
+                    f"待决#{pid} 已经过期或自动闭环（结局：{done}）——没有改动。")
+        resolve(pid, outcome, via="reply")
+        return (f"✅ 裁决已回流：待决#{pid} → {m.group(2)}"
+                f"（[{rec.get('event', '?')}] {str(rec.get('title', ''))[:48]}）。"
+                "台账已记，误报率下次统计时更新。")
+    rec = newest_requested_open(_project_aliases(project_dir), within_s=_REPLY_TTL_S)
+    if rec:
+        resolve(rec["id"], outcome, via="reply")
+        return (f"✅ 裁决已回流：待决#{rec['id']} → {m.group(2)}"
+                f"（[{rec.get('event', '?')}] {str(rec.get('title', ''))[:48]}）——"
+                "没带号，结的是本项目最近一条被请求的裁决。")
+    adds, _r = _load()
+    recent = [e for k, e in sorted(adds.items())
+              if k not in resolves and e.get("project") in _project_aliases(project_dir)
+              and e.get("requested") is True][-3:]
+    tail = "；".join(f"#{e['id']} {str(e.get('title', ''))[:24]}" for e in reversed(recent)) \
+        or "没有待裁决的记录"
+    return (f"没有带待决号，而本项目最近一条被请求的裁决已超过 30 分钟（或没有待决）——"
+            f"没有改动。要结哪一条请带上号，例如「{m.group(2)} #12」。"
+            f"本项目还在等的：{tail}")
+
+
+def _sensory_reply(vid, word, project_dir):
+    """感官读数入档：找进行中的清单里编号相同的脆弱点，落带结果的 human_check 化石。"""
+    result = "pass" if word in _SENSORY_PASS else "fail"
+    regress_dir = _find_regress_dir(project_dir)
+    if not regress_dir:
+        return "本项目没有接入治理（没有 .regress），感官读数没有地方入档。"
+    import glob
+    hit = None
+    for path in sorted(glob.glob(os.path.join(regress_dir, "manifests", "*.md"))):
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                head = f.read(12000)
+        except OSError:
+            continue
+        fm = head.split("\n---", 1)[0]
+        mid = re.search(r"^id:\s*(\S+)", fm, re.M)
+        status = re.search(r"^status:\s*(\S+)", fm, re.M)
+        if not mid or not status or status.group(1) not in ("in-progress", "verifying", "blocked"):
+            continue
+        if re.search(rf"^- id:\s*{re.escape(vid)}\s*$", fm, re.M):
+            hit = (mid.group(1), path)
+    if not hit:
+        return (f"没有找到进行中的清单里有脆弱点 {vid}——感官读数没有入档。"
+                "确认编号后重发，例如「V3 通过」。")
+    journal_append("human_check", manifest_id=hit[0], vid=vid, result=result)
+    if result == "pass":
+        return (f"✅ 感官终验已入档：{hit[0]} 的 {vid} 通过（human_check 化石已落地层）。"
+                f"下一步：把这条脆弱点标成 locked（verify 写 human_check:{vid}），"
+                "门禁核验的是这条读数，不复跑感官。")
+    return (f"❌ 感官终验已入档：{hit[0]} 的 {vid} 不通过——这是一条待修缺陷。"
+            "不要把这条脆弱点标 locked；修完再请人看一次。")
+
+
+def _human_channel_reply(text):
+    """返回给会话的回执文本；不是回复词返回 None。只认整句。"""
+    clean = re.sub(r'^/\S+\s*', '', str(text or "")).strip()
+    m = _VERDICT_REPLY_RE.match(clean)
+    if m:
+        # 号在前（「#12 误报」）或号在后（「误报 #12」）都认
+        return _verdict_reply(m, m.group(1) or m.group(3), os.environ.get("ZCODE_PROJECT_DIR")
+                              or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
+    for rx in _SENSORY_REPLY_RES:
+        m = rx.match(clean)
+        if m:
+            vid, word = (m.group(1), m.group(2)) if rx.pattern.startswith(r"^\s*([Vv]") \
+                else (m.group(2), m.group(1))
+            return _sensory_reply(vid.upper(), word, os.environ.get("ZCODE_PROJECT_DIR")
+                                  or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
+    return None
+
+
 def _record_hint_signals(prompt_text, reminders, shown_ids=None):
     """提示计数账本（v2.8.35 批238）。一次输入记一行：输入数加一，每条命中的
     提示命中加一，真的返回给会话了的展示再加一。只记提示号与计数，输入文本
@@ -633,6 +757,16 @@ def main():
 
     # 跳过系统消息
     if "<task-" in prompt_text or "<system" in prompt_text:
+        sys.exit(0)
+
+    # v2.8.38 批241：人的输入通道——回复词回流（裁决词、感官读数）。推送一直在教
+    # 「处理后回有用或误报」，此前没有任何东西接住这句话。只认整句，句中的词不算。
+    try:
+        receipt = _human_channel_reply(prompt_text)
+    except Exception:
+        receipt = None    # 通道是增强：回流失败不影响后面的入口检查
+    if receipt:
+        print(json.dumps({"additionalContext": receipt}, ensure_ascii=False))
         sys.exit(0)
 
     reminders = analyze_prompt(prompt_text)

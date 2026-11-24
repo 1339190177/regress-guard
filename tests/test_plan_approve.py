@@ -355,7 +355,8 @@ def test_approve_auto_resolves_pending(tmp_path, monkeypatch):
     assert r.returncode == 0
     assert "自动回流 1 条待决" in r.stdout
     s = pd.stats()
-    assert s["pending"] == 1 and s["resolved"]["useful"] == 1
+    # 批241：自动回流归「自动闭环」，不算人的「有用」
+    assert s["pending"] == 1 and s["auto_resolved"] == 1 and s["resolved"]["useful"] == 0
 
 
 # ─── P1#7：bad escape 不清空清单（评审批次二） ─────────────

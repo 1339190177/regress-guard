@@ -158,7 +158,9 @@ def test_resolve_by_ref_exact_and_legacy_fallback(tmp_path, monkeypatch):
     # 词边界：REGRESS-9 不误吃 REGRESS-2026-099（已决的不在未决池）
     assert pd.resolve_by_ref("REGRESS-9") == 1
     s = pd.stats()
-    assert s["pending"] == 1 and s["resolved"]["useful"] == 2
+    # 批241：按 ref 自动回流的是机器替人记的账，归「自动闭环」，不算人的「有用」
+    # ——它进误报率的分母会把误报率压低
+    assert s["pending"] == 1 and s["auto_resolved"] == 2 and s["resolved"]["useful"] == 0
 
 
 def test_resolve_by_ref_no_ambig_no_hit(tmp_path, monkeypatch):
