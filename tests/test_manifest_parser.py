@@ -397,3 +397,223 @@ def test_fallback_parity_with_pyyaml_on_template():
     for k in ("scan", "boundary"):
         assert fb.get(k) == yy.get(k), f"{k} 双解析器不对齐"
     assert fb.get("planned_changes") == yy.get("planned_changes")
+
+
+# ─── v2.8.43（批246）：兜底解析器的折行与去引号保真 ──────────────────
+# 兜底是零依赖环境里唯一的解析器。它逐行看键值：纯量的续行既不是键值也不是
+# 列表项，此前整行被丢；值首尾的引号字符一律剥掉，哪怕并不包住整个值。
+# 实测 210 份清单：69 份折行写复验命令，兜底读错 94 条（标本：批244、批245）。
+
+_WRAPPED = """id: R1
+status: in-progress
+tier: M
+requirement: 批N：一句话说不完的需求
+  第二行接着说
+  第三行
+understood_intent:
+  复述: 第一行
+    续行一
+  边界: 做=甲；不做=乙
+    续行带全角冒号：也照样是续行
+planned_changes:
+  - id: F1
+    file: src/pay.py
+    reason: 很长的理由
+      续行
+fragile_points:
+- id: V1
+  kind: oracle
+  description: 一段
+    两段
+  verify: cd regress-guard && python3 -m pytest tests/test_x.py -q -k
+    "worktree and (clean or passes)" -p no:cacheprovider
+  status: locked
+- id: V2
+  kind: oracle
+  verify: cd regress-guard && python3 -m pytest tests/test_y.py -q -k "cap or bounded"
+    -p no:cacheprovider
+  status: locked
+assumptions:
+  - "一条很长的假设
+    折成两行"
+self_review:
+  计划外: 无
+"""
+
+
+def test_parity_wrapped_manifest_fields():
+    """折行的清单：兜底与 PyYAML 读出同一份字段。两种折行标本都在——
+    引号开在续行上（批244）、首行以引号收尾（批245）。"""
+    import manifest_parser as mp
+    yaml = pytest.importorskip("yaml")
+    fb = mp._parse_fallback(_WRAPPED)
+    assert fb == yaml.safe_load(_WRAPPED)
+    v1, v2 = (f["verify"] for f in fb["fragile_points"])
+    assert v1.endswith('-p no:cacheprovider') and v2.count('"') == 2
+
+
+def test_fold_keeps_sibling_keys_apart():
+    """并回续行不能把兄弟键并进上一个值：列表项的键在短横之后那一列，
+    与它同缩进的是兄弟字段，不是续行。"""
+    import manifest_parser as mp
+    d = mp._parse_fallback(_WRAPPED)
+    assert list(d["planned_changes"][0]) == ["id", "file", "reason"]
+    assert d["planned_changes"][0]["reason"] == "很长的理由 续行"
+    fp = d["fragile_points"][0]
+    assert list(fp) == ["id", "kind", "description", "verify", "status"]
+    assert fp["description"] == "一段 两段" and fp["status"] == "locked"
+    assert d["understood_intent"]["边界"] == "做=甲；不做=乙 续行带全角冒号：也照样是续行"
+
+
+def test_unquote_only_when_wrapping():
+    """去引号只在同种引号包住整个值时做。此前值首尾的引号字符一律剥掉——
+    「-k "cap or bounded"」少了后引号，「it's」变成「it」。"""
+    import manifest_parser as mp
+    fm = ('a: 用 "x" 这种写法\n'
+          "b: it's\n"
+          'c: -k "a b"\n'
+          'd: "整句包住"\n'
+          "e: '单引号包住'\n"
+          'f: "包住" # 行尾注释\n'
+          'list:\n  - "src/**"\n')
+    d = mp._parse_fallback(fm)
+    assert d["a"] == '用 "x" 这种写法' and d["b"] == "it's"
+    assert d["c"] == '-k "a b"' and d["d"] == "整句包住" and d["e"] == "单引号包住"
+    assert d["f"] == "包住" and d["list"] == ["src/**"]
+    try:
+        import yaml
+        assert d == yaml.safe_load(fm)
+    except ImportError:
+        pass
+
+
+_BAD_INDENT = ("understood_intent:\n"
+               "  复述: 第一行\n"
+               "    续行缩进更深\n"
+               "  判据: 第一行\n"
+               "  续行却与键齐平\n"      # 既不是键值也不是续行：不是合法 YAML
+               "scan:\n"
+               "  entry: x\n")
+
+
+def test_problems_recorded_for_unclassified_lines(tmp_path):
+    """归类不了的行不再悄悄消失（标本：批245 清单「判据」的续行与键齐平）。
+    兜底把没读到的行连同文件行号报出来。"""
+    import manifest_parser as mp
+    problems = []
+    d = mp._parse_fallback(_BAD_INDENT, problems=problems)
+    assert d["understood_intent"] == {"复述": "第一行 续行缩进更深", "判据": "第一行"}
+    assert d["scan"] == {"entry": "x"}
+    assert [n for n, _t in problems] == [5] and "续行却与键齐平" in problems[0][1]
+    p = tmp_path / "m.md"
+    p.write_text("---\n" + _BAD_INDENT + "---\n", encoding="utf-8")
+    mp.parse_frontmatter(str(p))
+    got = mp.fallback_problems(str(p))
+    assert [n for n, _t in got] == [6], "文件行号：第 1 行是开头的 ---"
+
+
+def test_yaml_error_names_file_line(tmp_path):
+    """装了 PyYAML 时语法错误带文件行列留下；读还是读得到（别的读者要用
+    已收尾的旧清单），没错的清单两样都是空。"""
+    import manifest_parser as mp
+    pytest.importorskip("yaml")
+    p = tmp_path / "m.md"
+    p.write_text("---\nid: R1\nstatus: in-progress\nrequirement: 第一行\n续行却顶格\n---\n",
+                 encoding="utf-8")
+    assert (mp.parse_frontmatter(str(p)) or {}).get("id") == "R1"
+    err = mp.yaml_error(str(p))
+    assert "第 5 行" in err and "列" in err, err      # 行号是文件行号：第 1 行是开头的 ---
+    ok = tmp_path / "ok.md"
+    ok.write_text("---\nid: R2\nstatus: done\n---\n", encoding="utf-8")
+    mp.parse_frontmatter(str(ok))
+    assert mp.yaml_error(str(ok)) == "" and mp.fallback_problems(str(ok)) == []
+
+
+def test_yaml_error_asks_the_parser_if_not_yet_parsed(tmp_path):
+    """没先解析就问：自己去解析一次，不拿空串冒充「没错」。"""
+    import manifest_parser as mp
+    pytest.importorskip("yaml")
+    p = tmp_path / "m.md"
+    p.write_text("---\nid: R1\nstatus: in-progress\nrequirement: 第一行\n续行却顶格\n---\n",
+                 encoding="utf-8")
+    assert "第 5 行" in mp.yaml_error(str(p))
+
+
+# 语料里还有三种写法兜底读错（211 份实测）：流式映射 11 份、单引号转义 2 条复验命令、块标量 1 份。
+
+_FLOW = ('planned_changes:\n'
+         '  - {id: F1, file: "src/a.py", note: "逗号, 在引号里"}\n'
+         '  - {id: F2, file: src/b.py}\n'
+         'actual_changes: []\n')
+
+
+def test_flow_mapping_items_parse_like_pyyaml(tmp_path):
+    """「- {id: F1, file: "x"}」此前被读成一个键名带半截的垃圾——声明文件全丢。
+    零依赖机器上这直接是误拦：门禁看得见暂存了，声明集却是空的。"""
+    import manifest_parser as mp
+    d = mp._parse_fallback(_FLOW)
+    assert d["planned_changes"] == [
+        {"id": "F1", "file": "src/a.py", "note": "逗号, 在引号里"},
+        {"id": "F2", "file": "src/b.py"}]
+    p = tmp_path / "m.md"
+    p.write_text("---\nid: R1\nstatus: in-progress\n" + _FLOW + "---\n", encoding="utf-8")
+    assert sorted(mp.get_all_changed_files(str(p))) == ["src/a.py", "src/b.py"]
+    try:
+        import yaml
+        assert d["planned_changes"] == yaml.safe_load(_FLOW)["planned_changes"]
+    except ImportError:
+        pass
+
+
+def test_single_quoted_doubled_quote_is_one_quote():
+    """单引号串里的 '' 是一个引号（YAML 的转义）——复验命令里的引号不能翻倍。"""
+    import manifest_parser as mp
+    fm = "verify: '! grep -qE ''成都|通途'' docs/x.md'\n"
+    assert mp._parse_fallback(fm)["verify"] == "! grep -qE '成都|通途' docs/x.md"
+    try:
+        import yaml
+        assert mp._parse_fallback(fm)["verify"] == yaml.safe_load(fm)["verify"]
+    except ImportError:
+        pass
+
+
+_BLOCK = ('understood_intent: |\n'
+          '  第一行: 带冒号也是内容\n'
+          '  第二行\n'
+          'rollback: >-\n'
+          '  折叠成\n'
+          '  一段\n'
+          'scan:\n'
+          '  entry: x\n')
+
+
+def test_block_scalar_reads_like_pyyaml():
+    """块标量（| 与 >）：内容行是值，不是归类不了的行。"""
+    import manifest_parser as mp
+    problems = []
+    d = mp._parse_fallback(_BLOCK, problems=problems)
+    assert problems == []
+    assert d["understood_intent"] == "第一行: 带冒号也是内容\n第二行\n"
+    assert d["rollback"] == "折叠成 一段" and d["scan"] == {"entry": "x"}
+    try:
+        import yaml
+        assert d == yaml.safe_load(_BLOCK)
+    except ImportError:
+        pass
+
+
+def test_plain_list_item_with_colon_stays_a_string():
+    """「- F3 test_x.py:1992 补 encoding」是纯量不是键值（冒号后没有空白）——
+    此前按第一个冒号切开，读成一个键值对。211 份清单里 6 份的计划外改动这样写。"""
+    import manifest_parser as mp
+    fm = ("actual_changes:\n"
+          "  - F3 test_pre_commit_guard.py:1992 encoding+errors\n"
+          "  - 批162：commands/regress:trace.md（run 过滤一行）\n")
+    d = mp._parse_fallback(fm)
+    assert d["actual_changes"] == ["F3 test_pre_commit_guard.py:1992 encoding+errors",
+                                   "批162：commands/regress:trace.md（run 过滤一行）"]
+    try:
+        import yaml
+        assert d == yaml.safe_load(fm)
+    except ImportError:
+        pass

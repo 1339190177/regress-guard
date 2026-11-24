@@ -40,6 +40,16 @@ from host_env import ensure_utf8_stdio  # noqa: E402
 from manifest_parser import (get_all_changed_files, get_manifest_status,  # noqa: E402
                              update_frontmatter, get_fragile_points,
                              parse_frontmatter, ears_extract)
+try:
+    # 批246：解析问题留痕——清单的 YAML 语法错误与兜底没读到的行
+    from manifest_parser import (yaml_error as _mp_yaml_error,  # noqa: E402
+                                 fallback_problems as _mp_fallback_problems)
+except ImportError:  # 旧 lib：按「没问题」处理
+    def _mp_yaml_error(_path):
+        return ""
+
+    def _mp_fallback_problems(_path):
+        return []
 from git_diff_analyzer import get_staged_files, filter_files, find_untracked_changes  # noqa: E402
 from test_runner import run_tests  # noqa: E402
 from history import record as _history_record  # noqa: E402
@@ -1011,23 +1021,138 @@ def main():
             # session_relay.my_sids 单一来源，语义真源 docs/会话身份语义.md）
             # ——长对话续接换平台号而 shell env 停旧号时，relay 真身即自己
             # （run65-67/217 四次自拦标本收口）
-            if m_sid in my_ids:
-                mine.append(entry)
-            elif my_sid and m_sid and _lease_expired(parsed):
+            is_mine = (m_sid in my_ids or not (my_sid and m_sid)
+                       or bool(my_sid and m_sid and _lease_expired(parsed)))
+            # 批246：活跃清单的 YAML 语法错误。此前 PyYAML 报错后静默退到手写
+            # 兜底，字段可能被截坏（批245 的复验命令）而门禁照常采信。只拦活跃
+            # 清单——已收尾的旧清单里有 8 份本身就不是合法 YAML。
+            _ye = _mp_yaml_error(mf_path)
+            if _ye:
+                if is_mine:
+                    record(regress_dir, "commit_blocked", parsed.get("id", ""),
+                           reason="manifest_yaml_invalid", error=_ye[:160])
+                    emit_block(
+                        f"清单不是合法 YAML：{os.path.basename(mf_path)}（{_ye}）。\n\n"
+                        "手写兜底解析读出的字段不可信（折行的值会被截坏），这份清单"
+                        "说了不算。\n"
+                        "修好报出的那一行再提交——纯量的续行要比它的键缩进得更深。\n"
+                        "批准与临行时的准入回执本该先点到这一处。"
+                    )
+                else:
+                    print(f"REGRESS-GUARD (warning): 他会话的活跃清单 "
+                          f"{os.path.basename(mf_path)} 不是合法 YAML（{_ye}）——"
+                          "它的声明不可信，跨会话冲突检查对它按不可靠处理",
+                          file=sys.stderr)
+            elif is_mine:
+                _fp = _mp_fallback_problems(mf_path)
+                if _fp:
+                    print("REGRESS-GUARD (warning): 清单的这些行既不是键值也不是续行，"
+                          "手写解析没读到它们（本机没装 PyYAML，判不了语法）："
+                          + "、".join(f"第 {n} 行" for n, _t in _fp[:3])
+                          + f"——{os.path.basename(mf_path)}", file=sys.stderr)
+            if is_mine:
                 mine.append(entry)
             else:
-                (others if my_sid and m_sid else mine).append(entry)
+                others.append(entry)
 
     def _others_files():
-        """他人活跃清单声明的文件并集（集成态冲突检查的对照面）。"""
+        """他人活跃清单声明的文件并集（集成态冲突检查的对照面）。批246：声明
+        路径换到提交所在仓的路径空间再比。"""
         files = set()
         for p, _oid in others:
-            files.update(f.replace(os.sep, "/") for f in get_all_changed_files(p))
+            files.update(f.replace(os.sep, "/")
+                         for f in _in_commit_space(get_all_changed_files(p)))
         return files
 
-    _relevant_subs = None
+    # ─── 批246：提交所在仓恒相关 ───────────────────────────
+    # 门禁此前只靠「活跃清单声明的文件路径」认子仓（下面的声明锚定）。清单写
+    # 带仓前缀的路径时（.regress 在上一层，AI 一向写 regress-guard/x）一个子仓
+    # 都认不出——暂存清单恒空，越界检查、跨会话冲突、修 bug 提示全对着空集判
+    # （探针实证：子仓相对写法会拦清单外文件，带仓前缀的写法放行）。提交在哪个
+    # 仓发生是事实：从钩子载荷的工作目录取 git 顶层，不靠清单声明去推。
+    _vision_cache = None
 
-    def _relevant_subrepos():
+    def _commit_dir():
+        """提交命令的工作目录：载荷 tool_input.cwd → 顶层 cwd → 进程 cwd；再按
+        命令里提交之前的 cd 段逐段改写。"""
+        ti = _pl.get("tool_input") if isinstance(_pl, dict) else None
+        cur = ""
+        if isinstance(ti, dict):
+            cur = str(ti.get("cwd") or "")
+        if not cur and isinstance(_pl, dict):
+            cur = str(_pl.get("cwd") or "")
+        if not cur or not os.path.isdir(cur):
+            cur = os.getcwd()
+        cmd = str(ti.get("command") or "") if isinstance(ti, dict) else ""
+        for seg in re.split(r"&&|\|\||;|\n|\|", cmd):
+            if re.search(r"\b(?:git|hub)\s+(?:commit|ci)\b", seg):
+                break                      # 提交之后的 cd 与提交位置无关
+            m = re.match(r"\s*cd\s+(.+?)\s*$", seg)
+            if m:
+                arg = os.path.expanduser(m.group(1).strip().strip("\"'"))
+                if arg and arg != "-":
+                    cur = arg if os.path.isabs(arg) else os.path.join(cur, arg)
+        return cur if os.path.isdir(cur) else os.getcwd()
+
+    def _git_top(d):
+        """d 所在 git 仓的顶层（规范大小写）；不是 git 仓或查不了返回空串。"""
+        try:
+            r = subprocess.run(["git", "-C", d, "rev-parse", "--show-toplevel"],
+                               capture_output=True, text=True, timeout=5)
+            top = (r.stdout or "").strip() if r.returncode == 0 else ""
+            return os.path.normcase(os.path.abspath(top)) if top else ""
+        except Exception:
+            return ""
+
+    def _sub_staged(sub):
+        """子仓的暂存清单（子仓相对路径，去掉 .regress/）。"""
+        try:
+            r = subprocess.run(["git", "-C", sub, "diff", "--cached", "--name-only"],
+                               capture_output=True, text=True, timeout=10)
+            if r.returncode != 0:
+                return []
+            return [ln.strip().replace(os.sep, "/") for ln in r.stdout.splitlines()
+                    if ln.strip()
+                    and not ln.strip().replace(os.sep, "/").startswith(".regress/")]
+        except Exception:
+            return []  # 子仓扫描是增强：失败回到仅工作区仓（老行为）
+
+    def _vision():
+        """(提交所在仓的顶层, 它相对项目目录的路径前缀如 "nested/", 是否只靠本
+        规则才看见)。提交就在项目目录自己的仓里、或认不出时返回 ("", "", False)。"""
+        nonlocal _vision_cache
+        if _vision_cache is None:
+            _vision_cache = ("", "", False)
+            try:
+                pd = os.path.normcase(os.path.abspath(project_dir))
+                cand = _git_top(_commit_dir())
+                if (cand and cand != _git_top(project_dir)
+                        and cand.startswith(pd.rstrip(os.sep) + os.sep)):
+                    pref = os.path.relpath(cand, pd).replace(os.sep, "/") + "/"
+                    anchored = any(os.path.normcase(os.path.abspath(s)) == cand
+                                   for s in _anchored_subrepos())
+                    _vision_cache = (cand, pref, not anchored)
+            except Exception:
+                pass
+        return _vision_cache
+
+    def _in_commit_space(paths):
+        """清单声明的路径换到提交所在仓的路径空间：带这个仓前缀的去掉前缀
+        （regress-guard/x → x），其余原样——归一只剥提交所在仓自己的前缀。
+        提交不在子仓时原样返回。"""
+        _top, pref, _new = _vision()
+        return [p[len(pref):] if pref and p.startswith(pref) else p
+                for p in (f.replace(os.sep, "/") for f in paths)]
+
+    def _vision_enforced():
+        """held-out 触发与增量映射对「此前认不出的仓」是否已放开
+        （config gate_vision.enforce；默认影子）。"""
+        gv = config.get("gate_vision") if isinstance(config, dict) else None
+        return isinstance(gv, dict) and gv.get("enforce") is True
+
+    _anchored_subs = None
+
+    def _anchored_subrepos():
         """声明相关性锚定（088 二修；103 三析取加固）：只扫活跃清单
         （mine+others）声明文件锚定的一级子仓。v1.88.4 前的存在即相关被
         泛型浅名穿透（run14 标本：声明 README/.gitignore，任何含同名文件的
@@ -1038,9 +1163,9 @@ def main():
         C) 暂存实配：声明文件恰为该子仓当前暂存，且其基名非泛型四族
            （README*/.gitignore*/LICENSE*/CHANGELOG*——小集只护此稀有路径，
            防陈旧暂存+同名泛型误锚）"""
-        nonlocal _relevant_subs
-        if _relevant_subs is None:
-            _relevant_subs = []
+        nonlocal _anchored_subs
+        if _anchored_subs is None:
+            _anchored_subs = []
             decl = set()
             for p, _m in mine + others:
                 decl.update(f.replace(os.sep, "/")
@@ -1058,14 +1183,14 @@ def main():
                             and os.path.exists(os.path.join(sub, *d.split("/")))
                             for d in decl)
                         if deep:
-                            _relevant_subs.append(sub)
+                            _anchored_subs.append(sub)
                             continue
                         shallow_hits = sum(
                             1 for d in decl
                             if len(d.split("/")) == 1
                             and os.path.exists(os.path.join(sub, d)))
                         if shallow_hits >= 3:
-                            _relevant_subs.append(sub)
+                            _anchored_subs.append(sub)
                             continue
                         try:
                             r = subprocess.run(
@@ -1078,32 +1203,31 @@ def main():
                             staged = set()
                         if any(d in staged and not d.lower().startswith(
                                 _generic) for d in decl):
-                            _relevant_subs.append(sub)
+                            _anchored_subs.append(sub)
                 except Exception:
                     pass
-        return _relevant_subs
+        return _anchored_subs
+
+    def _relevant_subrepos():
+        """与本次提交相关的子仓：声明锚定的一级子仓，加上提交所在仓（批246）。"""
+        subs = list(_anchored_subrepos())
+        top, _pref, _new = _vision()
+        if top and all(os.path.normcase(os.path.abspath(s)) != top for s in subs):
+            subs.append(top)
+        return subs
 
     def _staged_list():
         """暂存清单（088 拓扑补：并集工作区仓+相关子仓）。
 
         .regress/ 是治理数据不参与 F3；嵌套仓拓扑下提交发生在子仓——只读
         工作区仓暂存恒空（088 活体标本：交集归因两连退回 fallback），故并入
-        相关子仓（声明锚定）的暂存，路径保持子仓相对=清单声明空间。
-        F3/跨会话冲突检查同获此修正——它们此前对嵌套仓提交同盲。"""
+        相关子仓的暂存，路径保持子仓相对=清单声明空间。
+        F3/跨会话冲突检查同获此修正——它们此前对嵌套仓提交同盲。
+        批246：相关子仓含提交所在仓（见 _vision）。"""
         base = [s for s in filter_files(get_staged_files(project_dir))
                 if not s.replace(os.sep, "/").startswith(".regress/")]
         for sub in _relevant_subrepos():
-            try:
-                r = subprocess.run(
-                    ["git", "-C", sub, "diff", "--cached", "--name-only"],
-                    capture_output=True, text=True, timeout=10)
-                if r.returncode == 0:
-                    base += [ln.strip().replace(os.sep, "/")
-                             for ln in r.stdout.splitlines()
-                             if ln.strip()
-                             and not ln.strip().replace(os.sep, "/").startswith(".regress/")]
-            except Exception:
-                pass  # 子仓扫描是增强：失败回到仅工作区仓（老行为）
+            base += _sub_staged(sub)
         return base
 
     def _staged_unfiltered():
@@ -1111,15 +1235,18 @@ def main():
         文件——判断「这批带没带测试」必须看原始清单，否则带了测试也照样提示。"""
         raw = [s.replace(os.sep, "/") for s in get_staged_files(project_dir)]
         for sub in _relevant_subrepos():
-            try:
-                r = subprocess.run(["git", "-C", sub, "diff", "--cached", "--name-only"],
-                                   capture_output=True, text=True, timeout=10)
-                if r.returncode == 0:
-                    raw += [ln.strip().replace(os.sep, "/")
-                            for ln in r.stdout.splitlines() if ln.strip()]
-            except Exception:
-                pass
+            raw += _sub_staged(sub)
         return raw
+
+    def _staged_for_mapping():
+        """增量映射用的暂存清单：路径相对项目目录（测试在那里跑）。提交所在仓的
+        文件带仓前缀（nested/tests/test_x.py），工作区仓的原样。"""
+        top, pref, _new = _vision()
+        out = [s.replace(os.sep, "/") for s in _staged_list()]
+        if top and pref:
+            own = set(_sub_staged(top))
+            out = [(pref + s) if s in own else s for s in out]
+        return out
 
     if mine:
         def _attribute_mine(mine_list, staged):
@@ -1135,8 +1262,7 @@ def main():
                 parsed = parse_frontmatter(p) or {}
                 if str(parsed.get("status") or "") == "planning":
                     continue
-                declared = {f.replace(os.sep, "/")
-                            for f in get_all_changed_files(p)}
+                declared = set(_in_commit_space(get_all_changed_files(p)))
                 # 批217：计分走 _attribution_score（排除通用件倾斜）；
                 # 平手（score>0）取声明边界更小者——更专属=更可能真属主；
                 # 再平手（含 score==0 纯通用件提交）按 id 字典序=全序终判，
@@ -1552,16 +1678,19 @@ def main():
 
     # ─── 5. staged 文件在清单内？──────────────────────
     try:
-        manifest_files = get_all_changed_files(manifest)
+        # 批246：声明路径换到提交所在仓的路径空间（regress-guard/x 按 x 计）
+        manifest_files = _in_commit_space(get_all_changed_files(manifest))
         staged = _staged_list()
         # 批165：boundary.include 通纳入——此前与 Edit 面分叉（boundary_guard
         # 认通配、此处只认精确 file: 集），机械清理批被迫逐条枚举 35 文件
         # 入册（163 活体）。staged 命中通配视同在册（track 回写出口不变）。
         _inc = _manifest_include_pats(manifest)
         if _inc:
+            _vt, _vpref, _vnew = _vision()
             manifest_files = manifest_files + [
                 s for s in staged
-                if _bg_path_matches(s.replace(os.sep, "/"), _inc, [])]
+                if _bg_path_matches(s.replace(os.sep, "/"), _inc, [])
+                or (_vpref and _bg_path_matches(_vpref + s.replace(os.sep, "/"), _inc, []))]
         untracked = find_untracked_changes(staged, manifest_files)
     except Exception as e:
         record(regress_dir, "error", manifest_id, error=f"diff analysis failed: {e}")
@@ -1776,7 +1905,19 @@ def main():
         if _incr_on:
             try:
                 from test_runner import map_incremental as _mi
-                _subset, _why = _mi(project_dir, _staged_list(), config)
+                _vt, _vpref, _vnew = _vision()
+                if _vnew and not _vision_enforced():
+                    # 批246 影子：增量映射在这个布局下从未生效过（暂存清单恒空）。
+                    # 第一次生效可能有预不见的误拦——先只记本来会跑什么，行为不变，
+                    # config gate_vision.enforce 打开才真做（顾问预审）。
+                    _would, _why = _mi(project_dir, _staged_for_mapping(), config)
+                    record(regress_dir, "note", manifest_id, note="vision_shadow",
+                           incremental=_would or [], why=_why)
+                    _subset = None
+                elif _vnew:
+                    _subset, _why = _mi(project_dir, _staged_for_mapping(), config)
+                else:
+                    _subset, _why = _mi(project_dir, _staged_list(), config)
             except Exception:
                 _subset, _why = None, "mapper-error"
             if _subset:
@@ -1843,6 +1984,18 @@ def main():
         try:
             _staged_now = [s.replace(os.sep, "/") for s in _staged_list()]
         except Exception:
+            _staged_now = []
+        _vt, _vpref, _vnew = _vision()
+        if (_vnew and not _vision_enforced()
+                and any(s.startswith(("hooks/", "scripts/")) for s in _staged_now)
+                and os.environ.get("RG_HELDOUT", "").lower()
+                not in ("off", "0", "false")):
+            # 批246 影子：held-out 束的触发条件看的也是暂存清单，在这个布局下
+            # 从未成立过。第一次生效前先只留痕，行为不变。
+            record(regress_dir, "note", manifest_id, note="vision_shadow", heldout=True)
+            print("REGRESS-GUARD (note): 提交触及 hooks——门禁此前在这个布局下看不见它，"
+                  "held-out 束这次没跑（影子记录）。确认无误后在 .regress/config.json 的 "
+                  "gate_vision 节写 enforce=true 放开。", file=sys.stderr)
             _staged_now = []
         if (any(s.startswith(("hooks/", "scripts/")) for s in _staged_now)
                 and os.environ.get("RG_HELDOUT", "").lower()
@@ -2081,6 +2234,7 @@ def main():
                incremental=bool(result.get("incremental")),
                subset=result.get("subset"),
                parallel=result.get("parallel"),
+               commit_repo=(_vpref or None),
                note=("full_calibration" if _calib else None))
         # 缓存落账（074）：真跑通过才写（命中路径不重写——条目已在）；增强位，失败静默
         # 批156：incremental 子集结果落账带 scope（观察数据）——lookup 侧

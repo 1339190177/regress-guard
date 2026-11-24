@@ -37,8 +37,12 @@ def run_guard(tool_command, project_dir, cwd=None, extra_env=None):
 @pytest.fixture
 def project(tmp_path):
     """标准测试项目：git 仓库 + .regress + 活跃清单。"""
+    return _mk_project(tmp_path / "proj")
+
+
+def _mk_project(p):
+    """夹具 project 的实体（批246：有的用例要两个互不影响的工作区）。"""
     import subprocess as sp
-    p = tmp_path / "proj"
     p.mkdir()
     sp.run(["git", "init", "-q"], cwd=str(p), check=True)
     sp.run(["git", "config", "user.email", "t@t.com"], cwd=str(p), check=True)
@@ -2205,3 +2209,244 @@ def test_expire_bypass_keeps_newer_window(tmp_path):
         {**newer, "bypass_until": "2020-01-01T00:00:00"}), encoding="utf-8")
     _expire_bypass(str(cfg_file), "2020-01-01T00:00:00")
     assert json.loads(cfg_file.read_text(encoding="utf-8")) == {"strict": True}
+
+
+# ─── v2.8.43（批246）：门禁的视力 ──────────────────────────────
+# 嵌套布局（.regress 在工作区根，代码是一级子仓）下，清单声明路径带仓前缀时
+# （regress-guard/x）门禁按子仓相对路径（x）去认子仓，一个都认不出——暂存清单
+# 恒空，越界检查、跨会话冲突、修 bug 提示、held-out 触发、增量映射全部对着空集判。
+# 探针实证：子仓相对写法会拦清单外文件，带仓前缀的写法放行。真实工作区 211 份
+# 清单全是带仓前缀的写法。批246 起提交所在仓恒并入暂存清单。
+
+def _run_payload(payload, project_dir, cwd=None):
+    """按给定载荷运行 guard（需要载荷 cwd 字段的形态用这个）。"""
+    env = dict(os.environ)
+    env.pop("CLAUDE_SESSION_ID", None)
+    env.pop("ZCODE_SESSION_ID", None)
+    env["CLAUDE_PROJECT_DIR"] = str(project_dir)
+    proc = subprocess.run(
+        [sys.executable, GUARD], input=json.dumps(payload), capture_output=True,
+        text=True, encoding="utf-8", errors="replace",
+        env=env, cwd=str(cwd or project_dir), timeout=60
+    )
+    return proc.returncode, proc.stderr, proc.stdout
+
+
+def _nested(project, declared, files=("src/n.js",), cfg=None, requirement="改一处逻辑"):
+    """嵌套布局：工作区根下一级子仓 nested。declared 是清单 RN 声明的文件
+    （通常写带仓前缀的路径），files 是子仓里要暂存的文件（子仓相对）。"""
+    import subprocess as sp
+    _passing_runner(project)
+    sub = project / "nested"
+    (sub / "src").mkdir(parents=True)
+    sp.run(["git", "init", "-q"], cwd=str(sub), check=True)
+    sp.run(["git", "config", "user.email", "t@t.com"], cwd=str(sub), check=True)
+    sp.run(["git", "config", "user.name", "t"], cwd=str(sub), check=True)
+    (sub / "src" / "n.js").write_text("n = 1\n", encoding="utf-8")
+    sp.run(["git", "add", "-A"], cwd=str(sub), check=True)
+    sp.run(["git", "commit", "-qm", "init"], cwd=str(sub), check=True)
+    for rel in files:
+        p = sub / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        if rel.endswith(".py") and os.path.basename(rel).startswith("test_"):
+            p.write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+        else:
+            p.write_text("n = 2\n" if rel.endswith(".js") else "x = 1\n", encoding="utf-8")
+    sp.run(["git", "add", "-A"], cwd=str(sub), check=True)
+    body = ("---\nid: RN\nstatus: in-progress\ntier: S\nrollback: git revert\n"
+            "requirement: " + requirement + "\nplanned_changes:\n")
+    for i, f in enumerate(declared, 1):
+        body += "  - id: F%d\n    file: %s\n" % (i, f)
+    _write_manifest_named(project, "RN.md", body + "actual_changes: []\n---\n")
+    config = {"strict": True}
+    config.update(cfg or {})
+    (project / ".regress" / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    return sub
+
+
+_NESTED_CMD = "git commit -m 改动（RN）；1/1"
+
+
+def _notes(project, note):
+    return [e for e in read_history(project) if e.get("note") == note]
+
+
+def _passed(project):
+    return [e for e in read_history(project)
+            if e.get("event") == "commit_passed" and e.get("manifest_id")]
+
+
+def test_vision_stray_file_in_prefixed_manifest_is_blocked(project):
+    """清单写带仓前缀的路径，子仓里暂存了清单外的文件：门禁看得见，拦下并点名。
+    修前：放行（探针实证）。"""
+    import subprocess as sp
+    sub = _nested(project, ["nested/src/n.js"], files=("src/n.js", "src/stray.js"))
+    code, err, _ = run_guard(_NESTED_CMD, project, cwd=sub)
+    assert code == 2 and "不在回归清单中" in err and "src/stray.js" in err, err
+    assert "src/n.js" not in err.split("不在回归清单中")[-1][:200], "声明内的不点名"
+    assert any(e.get("reason") == "untracked_files" for e in read_history(project))
+    sp.run(["git", "reset", "-q"], cwd=str(sub), check=True)   # 清理暂存
+
+
+def test_vision_declared_files_pass_and_attribute(project):
+    """声明内的文件照常放行，并归因到声明它们的那份清单（另有一份什么都没声明的
+    活跃清单在场）。"""
+    sub = _nested(project, ["nested/src/n.js"])
+    code, err, _ = run_guard(_NESTED_CMD, project, cwd=sub)
+    assert code == 0, err
+    assert _passed(project)[-1]["manifest_id"] == "RN"
+    assert _passed(project)[-1].get("commit_repo") == "nested/", "留痕：这次提交看见了哪个仓"
+
+
+def test_vision_other_manifest_prefix_gets_no_credit(project):
+    """归一只剥提交所在仓自己的前缀：声明的是别的子仓的路径，不给记功。"""
+    sub = _nested(project, ["other/src/n.js"])
+    code, err, _ = run_guard(_NESTED_CMD, project, cwd=sub)
+    assert code == 2 and "src/n.js" in err and "不在回归清单中" in err, err
+
+
+def test_vision_unrelated_repo_staging_not_mixed_in(project):
+    """提交所在仓之外还有别的仓留着暂存：不混进来（声明锚定的既有行为不变）。"""
+    import subprocess as sp
+    sub = _nested(project, ["nested/src/n.js"])
+    demo = project / "demo"
+    (demo / "src").mkdir(parents=True)
+    sp.run(["git", "init", "-q"], cwd=str(demo), check=True)
+    sp.run(["git", "config", "user.email", "t@t.com"], cwd=str(demo), check=True)
+    sp.run(["git", "config", "user.name", "t"], cwd=str(demo), check=True)
+    (demo / "src" / "math.js").write_text("m = 1\n", encoding="utf-8")
+    sp.run(["git", "add", "-A"], cwd=str(demo), check=True)
+    sp.run(["git", "commit", "-qm", "init"], cwd=str(demo), check=True)
+    (demo / "src" / "math.js").write_text("m = 2\n", encoding="utf-8")
+    sp.run(["git", "add", "-A"], cwd=str(demo), check=True)     # 陈旧暂存
+    code, err, _ = run_guard(_NESTED_CMD, project, cwd=sub)
+    assert code == 0, err
+    assert "math.js" not in err
+
+
+def test_vision_forms_cd_segment_and_payload_cwd(project):
+    """提交位置的三种来法：载荷顶层 cwd、tool_input.cwd、命令里的 cd 段
+    （进程工作目录停在工作区根时）。三种都要看见清单外的文件。"""
+    sub = _nested(project, ["nested/src/n.js"], files=("src/n.js", "src/stray.js"))
+    seen = []
+    for payload in ({"tool_name": "Bash", "cwd": str(sub),
+                     "tool_input": {"command": _NESTED_CMD}},
+                    {"tool_name": "Bash",
+                     "tool_input": {"command": _NESTED_CMD, "cwd": str(sub)}},
+                    {"tool_name": "Bash",
+                     "tool_input": {"command": "cd nested && " + _NESTED_CMD}}):
+        code, err, _ = _run_payload(payload, project)          # 进程 cwd = 工作区根
+        seen.append(code == 2 and "src/stray.js" in err)
+    assert seen == [True, True, True]
+
+
+def test_vision_boundary_glob_with_prefix(project):
+    """清单的边界通配写的是带仓前缀的 glob：暂存命中通配即视同在册，没命中的点名。"""
+    _write_manifest_named(project, "RN.md", (
+        "---\nid: RN\nstatus: in-progress\ntier: S\nrollback: git revert\n"
+        "planned_changes:\n  - id: F1\n    file: nested/src/n.js\nactual_changes: []\n"
+        "boundary:\n  include:\n  - nested/src/n*.js\n---\n"))
+    sub = _nested(project, [], files=("src/n.js", "src/n2.js", "src/stray.js"))
+    # 上面 _nested 重写了 RN.md，按带通配的那份再写一次
+    _write_manifest_named(project, "RN.md", (
+        "---\nid: RN\nstatus: in-progress\ntier: S\nrollback: git revert\n"
+        "planned_changes:\n  - id: F1\n    file: nested/src/n.js\nactual_changes: []\n"
+        "boundary:\n  include:\n  - nested/src/n*.js\n---\n"))
+    code, err, _ = run_guard(_NESTED_CMD, project, cwd=sub)
+    assert code == 2 and "src/stray.js" in err, err
+    assert "src/n2.js" not in err and "src/n.js" not in err
+
+
+def test_vision_shadow_then_enforce(tmp_path):
+    """held-out 触发与增量映射在这个布局下从未生效过：先影子记录、行为不变；
+    配置 gate_vision.enforce 打开后才真做。三段各用一个工作区——提交一旦通过，
+    清单会被盖章成 done。"""
+    incr = {"test_runner": {"incremental": True}}
+    # 一、触及 hooks：影子期不跑 held-out 束，留一条「本来会跑」的痕
+    sub = _nested(_mk_project(tmp_path / "a"),
+                  ["nested/hooks/scripts/x.py", "nested/tests/test_x.py"],
+                  files=("hooks/scripts/x.py", "tests/test_x.py"), cfg=incr)
+    code, err, _ = run_guard(_NESTED_CMD.replace("；1/1", "；2/2"), sub.parent, cwd=sub)
+    assert code == 0, err
+    shadow = _notes(sub.parent, "vision_shadow")
+    assert shadow and shadow[-1].get("heldout") is True
+    assert not _notes(sub.parent, "heldout_unexpected") and not _notes(sub.parent, "heldout_error")
+    assert _passed(sub.parent)[-1]["incremental"] is False, "影子期行为不变：照旧全量"
+    # 二、只暂存测试文件：增量映射本来会跑子集，影子期只记下来
+    sub = _nested(_mk_project(tmp_path / "b"), ["nested/tests/test_x.py"],
+                  files=("tests/test_x.py",), cfg=incr)
+    code, err, _ = run_guard(_NESTED_CMD.replace("；1/1", "；2/2"), sub.parent, cwd=sub)
+    assert code == 0, err
+    shadow = _notes(sub.parent, "vision_shadow")
+    assert len(shadow) == 1 and shadow[0].get("incremental") == ["nested/tests/test_x.py"]
+    assert _passed(sub.parent)[-1]["incremental"] is False
+    # 三、放开：不再记影子，增量映射真的按项目目录相对路径跑子集
+    sub = _nested(_mk_project(tmp_path / "c"), ["nested/tests/test_x.py"],
+                  files=("tests/test_x.py",),
+                  cfg={**incr, "gate_vision": {"enforce": True}})
+    code, err, _ = run_guard(_NESTED_CMD, sub.parent, cwd=sub)
+    assert code == 0, err
+    assert not _notes(sub.parent, "vision_shadow"), "放开后不再记影子"
+    last = _passed(sub.parent)[-1]
+    assert last["incremental"] is True and last["subset"] == 1, last   # 子集只含这一个文件
+
+
+_BAD_YAML = ("---\nid: RBAD\nstatus: in-progress\ntier: S\nrollback: git revert\n"
+             "understood_intent:\n  复述: 第一行\n  续行却与键齐平\nplanned_changes: []\n---\n")
+
+
+def test_yaml_error_active_manifest_blocks_with_line(project):
+    """活跃清单的 YAML 写坏了（标本：批245 清单「判据」的续行与键齐平）：装了
+    PyYAML 时门禁拦下并报出行列。修前静默退到手写兜底，没人知道。"""
+    pytest.importorskip("yaml")
+    _write_manifest_named(project, "RBAD.md", _BAD_YAML)
+    code, err, _ = run_guard("git commit -m 改动（R1）；1/1", project)
+    assert code == 2 and "不是合法 YAML" in err and "RBAD" in err, err
+    assert "第 8 行" in err, "报的是文件里的行号"
+    assert any(e.get("reason") == "manifest_yaml_invalid" for e in read_history(project))
+
+
+def test_yaml_error_done_manifest_ignored(project):
+    """语法错误出在已收尾的清单里：不管（真实工作区 211 份里有 8 份这样的旧清单，
+    按文件拦会把整个项目锁死）。"""
+    pytest.importorskip("yaml")
+    _passing_runner(project)
+    _write_manifest_named(project, "ROLD.md",
+                          "---\nid: ROLD\nstatus: done\nrequirement: 第一行\n续行却顶格\n---\n")
+    code, err, _ = run_guard("git commit -m 改动（R1）；1/1", project)
+    assert code == 0, err
+    assert "不是合法 YAML" not in err
+
+
+def test_yaml_error_foreign_manifest_only_warns(project):
+    """他会话的活跃清单写坏了：只警告，不拦我的提交（它的声明不可信，跨会话冲突
+    检查对它按不可靠处理）。"""
+    pytest.importorskip("yaml")
+    _passing_runner(project)
+    _stamp(project, "R1", MY_SID)
+    _write_manifest_named(project, "RBAD.md",
+                          _BAD_YAML.replace("id: RBAD", "id: RBAD\nsession: sess-other-1"))
+    code, err, _ = run_guard("git commit -m 改动（R1）；1/1", project,
+                             extra_env={"CLAUDE_SESSION_ID": MY_SID})
+    assert code == 0, err
+    assert "不是合法 YAML" in err and "RBAD" in err
+    assert not any(e.get("reason") == "manifest_yaml_invalid" for e in read_history(project))
+
+
+def test_bugfix_nudge_sees_tests_in_nested_commit(tmp_path):
+    """「修 bug 不带测试」的提示看的是暂存清单。带仓前缀的嵌套布局下它看到的是
+    空集——现场三次全是误报（批244、批245）。带了测试不再提示；没带照常提示。
+    两段各用一个工作区：提交一旦通过，清单会被盖章成 done，不能连着用。"""
+    no_test = _nested(_mk_project(tmp_path / "a"), ["nested/src/fix.py"],
+                      files=("src/fix.py",), requirement="修复支付重试的缺陷")
+    code, err, _ = run_guard(_NESTED_CMD, no_test.parent, cwd=no_test)
+    assert "暂存里没有测试文件" in err, "确实没带测试：照常提示"
+    with_test = _nested(_mk_project(tmp_path / "b"),
+                        ["nested/src/fix.py", "nested/tests/test_fix.py"],
+                        files=("src/fix.py", "tests/test_fix.py"),
+                        requirement="修复支付重试的缺陷")
+    ws = with_test.parent
+    code, err, _ = run_guard(_NESTED_CMD.replace("；1/1", "；2/2"), ws, cwd=with_test)
+    assert code == 0, err
+    assert "暂存里没有测试文件" not in err
+    assert not _notes(ws, "bugfix_without_test")

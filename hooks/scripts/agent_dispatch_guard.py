@@ -188,7 +188,7 @@ def acceptance_header(project_dir, my_ids, prompt):
         lines = []
         if not chosen:
             ids = "、".join(c["id"] for c in cands[:6])
-            return (f"6. 本会话进行中的清单：{ids}——任务说明没提到它们的文件，这里不注入验收行；"
+            return (f"  6. 本会话进行中的清单：{ids}——任务说明没提到它们的文件，这里不注入验收行；"
                     "需要判据就自己去读清单。")
         for n, c in enumerate(chosen[:ACC_MAX_PLANS], start=6):
             picked, seen_row = [], set()
@@ -203,11 +203,11 @@ def acceptance_header(project_dir, my_ids, prompt):
             if not picked:
                 continue            # 一条能用的判据都没有：不出空壳标题
             owed = sum(1 for r in c["rows"] if "✅" not in r)
-            lines.append(f"{n}. 验收边界（{c['id']}）：验收行是边界不是任务目标，"
+            lines.append(f"  {n}. 验收边界（{c['id']}）：验收行是边界不是任务目标，"
                          "与任务说明冲突时以清单为准。")
-            lines += [f"   - {p}" for p in picked]
+            lines += [f"     - {p}" for p in picked]
             if owed > ACC_MAX_ROWS:
-                lines.append(f"   …另有 {owed - ACC_MAX_ROWS} 条未验，需要时读清单")
+                lines.append(f"     …另有 {owed - ACC_MAX_ROWS} 条未验，需要时读清单")
         return "\n".join(lines)[:ACC_MAX_CHARS] if lines else ""
     except Exception:
         return ""

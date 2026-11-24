@@ -183,6 +183,21 @@ changes until you `/regress-init`). Once a manifest is active:
   boundary rather than the task; a manifest with no usable criterion
   contributes nothing. `docs/loops.md` is a one-page inventory of every
   loop in the plugin and where each positive one saturates.
+- **The gate sees what is being committed** (v2.8.43): in a nested
+  layout (governance data at the workspace root, code in a first-level
+  sub-repository) the gate used to recognise the sub-repository only
+  through the paths a manifest declares. With workspace-prefixed paths it
+  recognised none and evaluated every staged-file check against an empty
+  list — an out-of-manifest file could slip in (verified by probe). The
+  repository where the commit runs is now always part of the staged list,
+  and declared paths are compared in that repository's space. The
+  out-of-manifest check, cross-session clash and bugfix nudge take effect
+  at once; the held-out trigger and incremental test mapping, never
+  active in this layout, only record in shadow until `gate_vision.enforce`
+  is set. A malformed active manifest is blocked with the line and column
+  where PyYAML stopped and is named in the approval receipt, and the
+  zero-dependency fallback parser now folds wrapped lines (94 verify
+  commands across the real manifests were misread before).
 
 Note on `RG_*` env switches: hooks registered via `launcher.js` run in a
 **sanitized environment** (v1.69) — `RG_*`/`WECOM_*`/`GIT_*` variables set
@@ -251,7 +266,7 @@ MIT. Third-party: none at runtime (stdlib only).
 
 **实况（由 gen_reference.py 生成，勿手改本区）**
 
-- 命令：16 个 · hook 注册：12 个事件条目 · 测试函数：1312 个
+- 命令：16 个 · hook 注册：12 个事件条目 · 测试函数：1334 个
 
 | 命令 | 说明 |
 |---|---|

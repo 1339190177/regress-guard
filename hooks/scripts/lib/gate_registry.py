@@ -152,6 +152,10 @@ GATES = {
     "done_with_skips": _g("form", "M/L 盖章 done 但套件里有 skipped",
                           "修掉 skip，或 config test_runner.allow_skips 显式承认",
                           "v1.95.0 跳过语义"),
+    "manifest_yaml_invalid": _g(
+        "form", "活跃清单的 frontmatter 不是合法 YAML（装了 PyYAML 的机器才判得出）",
+        "按报出的行列修清单那一行——纯量的续行要比它的键缩进得更深",
+        "批246：批245 的清单续行与键齐平，静默退兜底把复验命令截坏"),
     # ── hygiene：卫生 ─────────────────────────────────────────────
     "untracked_files": _g("hygiene", "有未跟踪文件没在清单里归属",
                           "/regress-track 回写进清单留痕，或确认不该入库后处理掉",

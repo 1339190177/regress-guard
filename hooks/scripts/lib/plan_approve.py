@@ -341,6 +341,25 @@ def _entry_report(path, mdir, fm, mid):
     except Exception:
         pass
     # 三、缺件——与门禁同一套提取函数，只报不拦
+    # 批246：YAML 语法错误先于一切缺件——清单写坏了，上面读到的字段都不可信。
+    # 批245 的清单带着一处缩进错误走完了临行、实现、提交，直到门禁复验发现
+    # 复验命令被截坏才暴露。装了 PyYAML 的机器提交时会拦，这里先点到。
+    try:
+        from manifest_parser import fallback_problems as _fb_problems
+        from manifest_parser import yaml_error as _yaml_error
+    except ImportError:      # 旧 lib：无从判定
+        _yaml_error = _fb_problems = None
+    _ye = _yaml_error(path) if _yaml_error is not None else ""
+    if _ye:
+        lines.append(f"⚠️ 清单不是合法 YAML——提交时会被拦，现在修：{_ye}")
+        missing.append("yaml_invalid")
+    elif _fb_problems is not None:
+        _fp = _fb_problems(path)
+        if _fp:
+            lines.append("⚠️ 清单的这些行既不是键值也不是续行，手写解析没读到它们"
+                         "（本机没装 PyYAML，判不了语法）："
+                         + "、".join(f"第 {n} 行" for n, _t in _fp[:3]))
+            missing.append("yaml_invalid")
     tier = (field(fm, "tier") or "").upper()
     if tier in ("M", "L"):
         present, rows = ears_extract(path)

@@ -117,7 +117,7 @@ def test_dispatch_injects_acceptance_rows(tmp_path):
     for row in _ROWS[:3]:
         assert row in head, row
     assert _ROWS[3] not in head and "另有 2 条" in head
-    assert sum(1 for ln in head.splitlines() if ln.startswith("   - When")) == 3
+    assert sum(1 for ln in head.splitlines() if ln.lstrip().startswith("- When")) == 3
     assert "验：pytest" in head, "验收行自带验证命令"
 
 
@@ -154,7 +154,7 @@ def test_dispatch_injection_is_bounded(tmp_path):
     _with_body(p / ".regress" / "manifests" / "R9.md", _R9, rows + rows[:3])   # 含重复行
     original = "改 src/pay.py"
     head = _injected(_run(p, _payload(original)), original)
-    assert sum(1 for ln in head.splitlines() if ln.startswith("   - When")) == 3
+    assert sum(1 for ln in head.splitlines() if ln.lstrip().startswith("- When")) == 3
     assert "另有" in head and len(head) < 2600, len(head)
     # 解析不了的清单不拖累派发：守卫照样输出纪律头
     (p / ".regress" / "manifests" / "broken.md").write_text("---\nstatus: [没闭合\n---\n", encoding="utf-8")
@@ -169,10 +169,10 @@ def test_dispatch_long_row_keeps_its_verify_command(tmp_path):
     _with_body(p / ".regress" / "manifests" / "R9.md", _R9,
                ["- When " + "很长的判据" * 40 + "，则 结果" + tail])
     head = _injected(_run(p, _payload("改 src/pay.py")), "改 src/pay.py")
-    (line,) = [ln for ln in head.splitlines() if ln.startswith("   - When")]
-    assert "…" in line and len(line) <= len("   - ") + 240
+    (line,) = [ln for ln in head.splitlines() if ln.lstrip().startswith("- When")]
+    assert "…" in line and len(line) <= len("     - ") + 240
     assert line.endswith(tail) and "slow_case" in line
-    assert line.startswith("   - When 很长的判据")
+    assert line.lstrip().startswith("- When 很长的判据")
 
 
 def test_dispatch_offers_unverified_rows_first(tmp_path):
@@ -184,7 +184,7 @@ def test_dispatch_offers_unverified_rows_first(tmp_path):
     def offered(rows):
         _with_body(mf, _R9, rows)
         head = _injected(_run(p, _payload(original)), original)
-        return ([ln for ln in head.splitlines() if ln.startswith("   - When")], head)
+        return ([ln for ln in head.splitlines() if ln.lstrip().startswith("- When")], head)
 
     lines, head = offered([r + " ✅" for r in _ROWS[:2]] + _ROWS[2:])
     assert len(lines) == 3 and all(owed in ln for owed, ln in zip(_ROWS[2:], lines))

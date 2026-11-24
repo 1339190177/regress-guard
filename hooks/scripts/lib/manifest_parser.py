@@ -27,7 +27,12 @@ def parse_frontmatter(filepath):
     - 手写 fallback 的结果若连 id 和 status 都没有，视同解析失败返回 None
       ——坏 YAML 清单必须交阻断（pre_commit_guard 的 None 分支），
       不能静默混成"无活跃清单"放行（2026-09-08 评审 P0 活体路径）
+    - 批246：PyYAML 报错而兜底还读得到字段时，结果照给（已收尾的旧清单里
+      有 8 份本身就不是合法 YAML，别的读者要用），错误经 yaml_error 留下
+      ——门禁对活跃清单据此拦，准入回执据此点名。此前这一步是静默的。
     """
+    apath = os.path.abspath(filepath)
+    state = _PARSE_STATE[apath] = {"yaml_error": "", "problems": []}
     try:
         with open(filepath, "r", encoding="utf-8", errors="replace") as f:
             content = f.read()
@@ -51,14 +56,64 @@ def parse_frontmatter(filepath):
             if isinstance(data, dict):
                 return data
             if data is not None:  # YAML 顶层是列表/标量 = 坏清单
+                state["yaml_error"] = ("frontmatter 顶层不是键值表（PyYAML 读成 "
+                                       f"{type(data).__name__}）")
                 return None
-        except yaml.YAMLError:
-            pass  # fallback 到手写
+        except yaml.YAMLError as e:
+            state["yaml_error"] = _yaml_error_text(e)  # 记下原话，退到手写
 
-    fallback = _parse_fallback(yaml_text)
+    problems = []
+    fallback = _parse_fallback(yaml_text, problems=problems)
+    state["problems"] = [(n + 1, t.strip()) for n, t in problems]  # 文件行号
     if not fallback.get("id") and not fallback.get("status"):
         return None  # 手写解析也拿不到任何字段 → 解析失败，交阻断
     return fallback
+
+
+# ─── 解析问题留痕（批246）────────────────────────────────────────
+# PyYAML 报错后这里原本静默退到手写兜底——清单写坏了没人知道，兜底还可能把
+# 折行的值读错（批245 的复验命令被截成引号不配对，提交被门禁拦下才发现）。
+_PARSE_STATE: dict = {}   # 绝对路径 → {"yaml_error": 带文件行列的一句话, "problems": [(行号, 原文)]}
+
+
+def _state(filepath):
+    """这个文件的解析状态；还没解析过就解析一次。文件读不到时状态为空。"""
+    apath = os.path.abspath(filepath)
+    if apath not in _PARSE_STATE:
+        parse_frontmatter(filepath)
+    return _PARSE_STATE.get(apath) or {"yaml_error": "", "problems": []}
+
+
+def yaml_error(filepath):
+    """frontmatter 的 YAML 语法错误（PyYAML 原话，文件行列）。没错、或本机没装
+    PyYAML 而无从判定时返回空串。"""
+    return _state(filepath)["yaml_error"]
+
+
+def fallback_problems(filepath):
+    """手写兜底归类不了的行 [(文件行号, 原文)]——兜底没读到这些行。"""
+    return list(_state(filepath)["problems"])
+
+
+def _yaml_error_text(e):
+    """PyYAML 异常 → 一句带文件行列的话。frontmatter 在文件里从第 2 行起
+    （第 1 行是开头的 ---），所以行号加一。报的是出问题的那一行（起点），
+    不是解析器读到哪儿才发现不对（往往是下一行）。"""
+    def at(m):
+        return f"第 {m.line + 2} 行第 {m.column + 1} 列" if m is not None else ""
+
+    ctx_mark, mark = (getattr(e, "context_mark", None),
+                      getattr(e, "problem_mark", None))
+    start, end = at(ctx_mark), at(mark)
+    same = (ctx_mark is None or mark is None
+            or (ctx_mark.line, ctx_mark.column) == (mark.line, mark.column))
+    if same:
+        where = end or start or "位置未知"
+    else:
+        where = f"{start} 起（读到 {end}）"
+    ctx = str(getattr(e, "context", "") or "")
+    prob = str(getattr(e, "problem", "") or e)
+    return f"{where}：{ctx + '——' if ctx else ''}{prob}"
 
 
 def read_frontmatter(filepath, line_cap=200):
@@ -240,7 +295,7 @@ def ears_extract(manifest_path):
 
 # ─── 手写 fallback 解析器 ─────────────────────────────
 
-def _parse_fallback(yaml_text):
+def _parse_fallback(yaml_text, problems=None):
     """零依赖的 YAML frontmatter 解析（处理我们定义的有限结构）。
 
     126（清洁环境矩阵三捕获）：与 PyYAML 行为对齐的三处补齐——
@@ -249,6 +304,8 @@ def _parse_fallback(yaml_text):
     ③ 空值键的嵌套映射（"scan:" + 缩进 "card: x" 曾被压平到顶层——
       PyYAML 给 dict，fallback 给 []）。首个子行定型："- " → 列表，
       缩进 k:v → 映射；深层嵌套不支持（我们语法一层）。
+    批246：先并回纯量的折行再逐行看（_fold_plain_scalars）；归类不了的行
+    （既不是键值、列表项，也不是续行）经 problems 报出——此前整行悄悄消失。
     """
     result = {}
     current_list_key = None
@@ -271,7 +328,7 @@ def _parse_fallback(yaml_text):
                 tgt.append(current_list_item)
         current_list_item = None
 
-    for line in yaml_text.split("\n"):
+    for lineno, line in _fold_plain_scalars(yaml_text):
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
@@ -279,27 +336,35 @@ def _parse_fallback(yaml_text):
         if stripped.startswith("- "):
             item_body = stripped[2:]
             current_map_key = None  # 列表语境接管
-            if ":" in item_body:
+            if item_body.startswith("{") and item_body.endswith("}"):
+                # 批246：流式映射「{id: F1, file: "x"}」——此前按第一个冒号切，
+                # 读成键名带半截的垃圾，声明文件全丢
                 flush_item()
-                key, _, val = item_body.partition(":")
-                key = key.strip()
-                val = val.strip().strip('"').strip("'")
-                current_list_item = {}
-                if val:
-                    current_list_item[key] = (
-                        _parse_list(val) if key == "tests_required" else _parse_scalar(val)
-                    )
+                current_list_item = _parse_flow_map(item_body)
             else:
-                if current_inner or current_list_key is not None:
+                # 键后须是「冒号加空白」：「- F3 test_x.py:1992 补 encoding」是纯量
+                # 不是键值（批246：此前见到冒号就切）
+                kv = _split_key(item_body)
+                if kv:
                     flush_item()
-                    if current_inner:
-                        outer, inner = current_inner
-                        result[outer].setdefault(inner, []).append(
-                            _parse_scalar(item_body))
-                    else:
-                        tgt = result.get(current_list_key)
-                        if isinstance(tgt, list):
-                            tgt.append(_parse_scalar(item_body))
+                    key = kv[0].strip("\"'")
+                    val = _unquote(kv[1].strip())
+                    current_list_item = {}
+                    if val:
+                        current_list_item[key] = (
+                            _parse_list(val) if key == "tests_required" else _parse_scalar(val)
+                        )
+                else:
+                    if current_inner or current_list_key is not None:
+                        flush_item()
+                        if current_inner:
+                            outer, inner = current_inner
+                            result[outer].setdefault(inner, []).append(
+                                _parse_scalar(item_body))
+                        else:
+                            tgt = result.get(current_list_key)
+                            if isinstance(tgt, list):
+                                tgt.append(_parse_scalar(item_body))
             continue
 
         if current_list_item is not None and line.startswith(" ") and ":" in stripped:
@@ -350,9 +415,113 @@ def _parse_fallback(yaml_text):
             else:
                 result[key] = _parse_scalar(val)
                 current_list_key = None
+        elif problems is not None:
+            problems.append((lineno, line))    # 兜底不认得这一行：报出去，不吞
 
     flush_item()
     return result
+
+
+# 块标量的指示符：兜底不支持，不当作纯量的开头（内容行会作为归类不了的行报出）
+_BLOCK_SCALARS = ("|", "|-", "|+", ">", ">-", ">+")
+
+
+def _split_key(st):
+    """按键后第一个「冒号加空白或行尾」切成 (键, 值)；切不开返回 None。"""
+    m = re.search(r":(?:\s|$)", st)
+    if not m or not st[:m.start()].strip():
+        return None
+    return st[:m.start()].strip(), st[m.end():].strip()
+
+
+def _plain_scalar_key_indent(line, indent):
+    """这一行以非空纯量结尾时，返回续行必须比它更深的那个缩进列；否则 None。
+    列表项「- 键: 值」的键在短横之后那一列——与它同缩进的是兄弟字段，不是
+    续行；列表项本身就是纯量时（「- 一段话」折行），续行只需比短横深。"""
+    body = line[indent:]
+    m = re.match(r"-\s+", body)
+    if m:
+        col = indent + m.end()
+        rest = line[col:].strip()
+        kv = _split_key(rest)
+        if kv is None:
+            return indent if rest else None
+        return col if _is_plain_value(kv[1]) else None
+    kv = _split_key(line.strip())
+    if not kv:
+        return None
+    return indent if _is_plain_value(kv[1]) else None
+
+
+def _is_plain_value(val):
+    """值的实体非空且不是块标量指示符（行尾注释不算值——否则「scan:  # 注释」
+    后面的子键会被当成续行并进去）。"""
+    val = _strip_comment(val)
+    return bool(val) and val.rstrip("0123456789") not in _BLOCK_SCALARS
+
+
+def _fold_plain_scalars(yaml_text):
+    """逐行产出 (行号, 逻辑行)：纯量的折行并回它所属的那一行，换行并成一个
+    空格（YAML 的折行规则）；块标量（| 与 >）的内容行并成一个带引号的值。
+
+    续行=比它所属的键缩进得更深的下一行，且上一行以非空纯量结尾（键值行，
+    或本身就是纯量的列表项）。批246：兜底逐行看键值，续行既不是键值也不是
+    列表项，此前整行被丢——折行的复验命令只剩前半截。空行与注释行结束纯量。"""
+    out, key_indent, block = [], None, None
+    for lineno, line in enumerate(yaml_text.split("\n"), 1):
+        indent = len(line) - len(line.lstrip(" "))
+        if block is not None:
+            if not line.strip() or indent > block["indent"]:
+                block["lines"].append(line)
+                continue
+            _close_block(out, block)       # 块到此为止；这一行按常规处理
+            block = None
+        st = line.strip()
+        if not st or st.startswith("#"):
+            out.append((lineno, line))
+            key_indent = None
+            continue
+        if key_indent is not None and indent > key_indent:
+            prev_no, prev = out[-1]
+            out[-1] = (prev_no, prev.rstrip() + " " + st)
+            continue
+        out.append((lineno, line))
+        kv = _split_key(st)
+        indicator = (_strip_comment(kv[1]).rstrip("0123456789")
+                     if kv else "")
+        if indicator in _BLOCK_SCALARS:
+            block = {"indent": indent, "lines": [], "fold": indicator}
+            key_indent = None
+            continue
+        key_indent = _plain_scalar_key_indent(line, indent)
+    if block is not None:
+        _close_block(out, block)
+    return out
+
+
+def _close_block(out, block):
+    """块标量收尾：内容行并成一个值，替换掉占位的那一行「键: |」。
+    | 保留换行、> 行间并成空格；不带 - 的结尾带一个换行。块内的空行按
+    折叠并成空格——与 PyYAML 的「空行是换行」不一致，是已知的子集。"""
+    lines = list(block["lines"])
+    while lines and not lines[-1].strip():
+        lines.pop()
+    body_indent = min((len(ln) - len(ln.lstrip(" ")) for ln in lines if ln.strip()),
+                      default=0)
+    texts = [(ln[body_indent:] if ln.strip() else "") for ln in lines]
+    if ">" in block["fold"]:
+        text = " ".join(t for t in texts if t)
+    else:
+        text = "\n".join(texts)
+    if not block["fold"].endswith("-") and text:
+        text += "\n"
+    if '"' not in text:
+        quoted = '"' + text + '"'
+    else:
+        quoted = "'" + text.replace("'", "''") + "'"
+    lineno, line = out[-1]
+    out[-1] = (lineno, line[:len(line) - len(line.lstrip(" "))]
+               + _split_key(line.strip())[0] + ": " + quoted)
 
 
 def _dump_fallback(data):
@@ -419,7 +588,49 @@ def _parse_scalar(val):
         return int(val)
     except ValueError:
         pass
-    return val.strip('"').strip("'")
+    return _unquote(val)
+
+
+def _unquote(val):
+    """同一种引号包住整个值才去引号；只是开头或结尾带引号字符的原样保留。
+    单引号串里的 '' 是一个引号（YAML 的转义）。
+    批246：此前值首尾的引号字符一律剥掉——「-k "cap or bounded"」少了后引号，
+    「it's」变成「it」。"""
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
+        inner = val[1:-1]
+        return inner.replace("''", "'") if val[0] == "'" else inner
+    return val
+
+
+def _split_flow(body):
+    """流式写法里按逗号切分——引号里的逗号不算。"""
+    parts, buf, quote = [], "", ""
+    for ch in body:
+        if quote:
+            buf += ch
+            if ch == quote:
+                quote = ""
+        elif ch in "\"'":
+            quote = ch
+            buf += ch
+        elif ch == ",":
+            parts.append(buf)
+            buf = ""
+        else:
+            buf += ch
+    if buf.strip():
+        parts.append(buf)
+    return [p.strip() for p in parts]
+
+
+def _parse_flow_map(body):
+    """「{键: 值, 键: 值}」→ dict。211 份清单里有 11 份的改动点这样写。"""
+    out = {}
+    for part in _split_flow(body.strip()[1:-1]):
+        key, sep, val = part.partition(":")
+        if sep and key.strip():
+            out[key.strip().strip("\"'")] = _parse_scalar(val.strip())
+    return out
 
 
 def _parse_list(val):

@@ -42,6 +42,7 @@ planned_changes:
   - id: F1
     # file 用「提交所在仓的相对路径」（嵌套仓拓扑下=子仓相对，如 hooks/scripts/xxx.py
     # 而非 regress-guard/hooks/scripts/xxx.py——清单声明空间与 F3 匹配以提交仓为基准；
+    # 批246 起带仓前缀的写法门禁也认（按提交所在仓归一后比对），推荐写法不变；
     # 占位符用 xxx 形态：check_docs 对 xxx/example 豁免路径存在性检查）
     file: "{{FILE_PATH}}"
     type: method-logic

@@ -5,6 +5,8 @@ import re
 import subprocess
 import sys
 
+import pytest
+
 SCRIPT = os.path.join(os.path.dirname(__file__), "..", "hooks", "scripts",
                       "lib", "plan_approve.py")
 SCRIPT = os.path.abspath(SCRIPT)
@@ -697,6 +699,23 @@ def test_entry_report_names_missing_pieces(tmp_path):
     _entry_manifest(clean, decisions="ambiguities_resolved: []")
     rc = run_approve(clean)
     assert "⚠️" not in rc.stdout, rc.stdout
+
+
+def test_entry_report_names_yaml_error(tmp_path):
+    """清单的 YAML 写坏了：批准时就点名并报出行列（批246）。批245 的清单带着
+    一处缩进错误走完了临行、实现、提交，直到门禁复验发现复验命令被截坏才暴露。"""
+    pytest.importorskip("yaml")
+    proj = make_proj(tmp_path)
+    p = _entry_manifest(proj, decisions="ambiguities_resolved: []")
+    head, sep, rest = p.read_text(encoding="utf-8").partition("\n---\n")
+    p.write_text(head + "\nunderstood_intent:\n  复述: 第一行\n  续行却与键齐平"
+                 + sep + rest, encoding="utf-8")
+    r = run_approve(proj, journal="on")
+    assert r.returncode == 0, r.stderr
+    assert "不是合法 YAML" in r.stdout and "现在修" in r.stdout, r.stdout
+    assert re.search(r"第 \d+ 行第 \d+ 列", r.stdout), r.stdout
+    ev = [e for e in journal_events(proj) if e.get("kind") == "entry_report"]
+    assert "yaml_invalid" in ev[0]["missing"]
 
 
 def _ledger(proj):
