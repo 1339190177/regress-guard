@@ -305,3 +305,52 @@ def test_install_risk_watch_covers_cron_tools(tmp_path):
                        for h in e["hooks"])]
     assert set(entry["matcher"].split("|")) >= {
         "Bash", "Edit", "Write", "CronCreate", "CronUpdate", "CronDelete"}
+
+
+# ─── v2.8.44（批247）：全局指令里的「可用命令」从 commands 目录现取 ──────
+# 此前是 install.py 里手写的 14 个——目录里 16 个，/regress-stats 与
+# /regress-characterize 没列进去。清单是会腐烂的宣称，目录才是真相。
+
+def _listed_commands(zh):
+    import re
+    text = (zh / "AGENTS.md").read_text(encoding="utf-8")
+    block = text.split("<!-- regress-guard start -->")[1]
+    return re.findall(r"/regress-[a-z]+", block.split("可用命令：")[1])
+
+
+def test_agents_block_lists_every_installed_command(tmp_path, monkeypatch):
+    """契约块里的可用命令与 commands 目录逐个相等、按名排序。目录即真相：往目录里
+    多放一个命令文件，清单跟着多一个。"""
+    plug = _plugin_copy(tmp_path)
+    (plug / "commands" / "regress-zzzprobe.md").write_text(
+        "---\ndescription: 探针命令\n---\n", encoding="utf-8")
+    m, zh = _install_module(monkeypatch, plug, tmp_path / "home", sandbox=False)
+    m.inject_agents()
+    listed = _listed_commands(zh)
+    expected = sorted("/" + f[:-3] for f in os.listdir(plug / "commands")
+                      if f.endswith(".md"))
+    assert listed == expected, (listed, expected)
+    assert "/regress-stats" in listed and "/regress-zzzprobe" in listed
+
+
+def test_agents_block_is_idempotent(tmp_path, monkeypatch):
+    """装两次，全局指令一个字节都不变——目录读取顺序不稳，不排序每次装机都会改写它。"""
+    plug = _plugin_copy(tmp_path)
+    m, zh = _install_module(monkeypatch, plug, tmp_path / "home", sandbox=False)
+    m.inject_agents()
+    first = (zh / "AGENTS.md").read_bytes()
+    m.inject_agents()
+    assert (zh / "AGENTS.md").read_bytes() == first
+
+
+def test_agents_block_kept_when_commands_unreadable(tmp_path, monkeypatch, capsys):
+    """commands 目录读不到：不把「可用命令」写成空的——那等于宣称没有命令，比旧清单
+    更错。告警，原有契约块原样保留（顾问预审的护栏）。"""
+    plug = _plugin_copy(tmp_path)
+    m, zh = _install_module(monkeypatch, plug, tmp_path / "home", sandbox=False)
+    m.inject_agents()
+    before = (zh / "AGENTS.md").read_bytes()
+    shutil.rmtree(plug / "commands")
+    m.inject_agents()
+    assert (zh / "AGENTS.md").read_bytes() == before
+    assert "commands" in capsys.readouterr().out

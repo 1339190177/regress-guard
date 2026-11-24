@@ -390,8 +390,40 @@ def register_hooks() -> None:
     info(f"hook 注册 → {CONFIG_FILE}")
 
 
+def _agents_command_list() -> list:
+    """「可用命令」从 commands 目录现取，按名排序。批247：此前是契约块里手写的
+    14 个——目录里 16 个，/regress-stats 与 /regress-characterize 没列进去。清单是
+    会腐烂的宣称，目录才是真相（本文件自己就写着「以实际装入为准」）。"""
+    try:
+        return sorted(f[:-3] for f in os.listdir(os.path.join(PLUGIN_ROOT, "commands"))
+                      if f.startswith("regress-") and f.endswith(".md"))
+    except OSError:
+        return []
+
+
+def _format_command_list(names: list) -> str:
+    """命令清单折成每行七十来列。"""
+    line, lines = "", []
+    for name in names:
+        piece = "/" + name
+        if line and len(line) + 2 + len(piece) > 74:
+            lines.append(line)
+            line = piece
+        else:
+            line = f"{line}, {piece}" if line else piece
+    if line:
+        lines.append(line)
+    return ",\n".join(lines)
+
+
 def inject_agents() -> None:
-    """注入 AGENTS.md 回归契约 + 灵魂（内容与 install.sh 时代逐字一致）。"""
+    """注入 AGENTS.md 回归契约 + 灵魂（内容与 install.sh 时代逐字一致；批247 起
+    「可用命令」一行从 commands 目录现取）。"""
+    names = _agents_command_list()
+    if not names:
+        # 空的「可用命令」等于宣称没有命令，比旧清单更错——原有契约块保持原样
+        warn("commands 目录读不到或里面没有命令——AGENTS.md 的契约块保持原样")
+        return
     SOUL_START = "<!-- regress-guard soul start -->"
     SOUL_END = "<!-- regress-guard soul end -->"
     CONTRACT_START = "<!-- regress-guard start -->"
@@ -429,10 +461,7 @@ def inject_agents() -> None:
 `~/.zcode/regress-guard-hooks/lib/`（journal.py / plan_approve.py / history.py 都在），
 `<插件路径>/hooks/scripts/lib/` 是源码等价路径。
 
-可用命令：/regress-init, /regress-plan, /regress-track, /regress-verify,
-/regress-quick, /regress-bypass, /regress-learn, /regress-evolve,
-/regress-trace, /regress-resume, /regress-finish,
-/regress-install, /regress-uninstall, /regress-update
+可用命令：{_format_command_list(names)}
 {CONTRACT_END}"""
 
     FULL_BLOCK = SOUL + "\n\n" + CONTRACT
