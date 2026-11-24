@@ -116,3 +116,69 @@ def test_hooks_cc_puts_fail_watch_on_post_tool_use(tmp_path):
     # ZCode 原位不动：PostToolUseFailure 仍保留
     assert any("fail_watch" in h["command"]
                for g in data["hooks"].get("PostToolUseFailure", []) for h in g["hooks"])
+
+
+# ─── v2.8.40（批243）：失败事件带脱敏的错误摘录 ────────────────────────
+# 标本：自仓 163 条失败里 121 条是 Edit 失败、最大单一目标是清单文件自己，
+# 化石只记「哪个工具、哪个文件」，没记「报了什么」，至今归不了因。
+
+def _fossil_lines(proj):
+    p = os.path.join(str(proj), ".regress", "journal", "events.jsonl")
+    if not os.path.exists(p):
+        return []
+    return [json.loads(ln) for ln in open(p, encoding="utf-8") if ln.strip()]
+
+
+def _run_with_journal(monkeypatch, tmp_path, payload):
+    proj = tmp_path / "proj"
+    (proj / ".regress").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("REGRESS_JOURNAL", "on")
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(proj))
+    for key in ("ZCODE_PROJECT_DIR",):
+        monkeypatch.delenv(key, raising=False)
+    _run(monkeypatch, tmp_path, payload)
+    return [e for e in _fossil_lines(proj) if e.get("kind") == "tool_fail"]
+
+
+def test_tool_fail_carries_error_excerpt(monkeypatch, tmp_path):
+    """摘录压成单行、留头部。"""
+    fossils = _run_with_journal(monkeypatch, tmp_path, {
+        "tool_name": "Edit", "tool_input": {"file_path": "/p/a.py"},
+        "tool_response": "Error: String to replace not found in file.\nLine 12: mismatch\n"})
+    assert len(fossils) == 1
+    assert fossils[0]["error"] == "Error: String to replace not found in file. Line 12: mismatch"
+    # 载荷没有错误文本：不带摘录字段，也不崩（同一项目的地层是累加的，看最新一条）
+    fossils = _run_with_journal(monkeypatch, tmp_path, {
+        "tool_name": "Edit", "tool_input": {"file_path": "/p/b.py"}})
+    assert len(fossils) == 2
+    assert "error" not in fossils[-1] and "error_dropped" not in fossils[-1]
+
+
+def test_error_excerpt_masks_secrets(monkeypatch, tmp_path):
+    """内网地址换成占位；像密钥的长串换成占位；提到凭据的失败文本整条不进地层。
+    载荷的 tool_response 是 dsh 归一化契约的形态（方括号里带冒号）。"""
+    fossils = _run_with_journal(monkeypatch, tmp_path, {
+        "tool_name": "Bash", "tool_input": {"command": "ssh -L 5432:10.1.2.3:5432 host"},
+        "tool_response": "[exit code: 1] ssh: connect to host 10.1.2.3 port 22: "
+                         "Connection refused; url was https://intranet.test/health"})
+    err = fossils[-1]["error"]
+    assert "10.1.2.3" not in err and "<地址>" in err and "Connection refused" in err
+    # 像密钥的长串（base64 / 十六进制）：换成占位，其余保留
+    fossils = _run_with_journal(monkeypatch, tmp_path, {
+        "tool_name": "Bash", "tool_input": {"command": "x"},
+        "tool_response": "[exit code: 1] decode failed for "
+                         "U2FtcGxlVG9rZW5AMjAyNnh5el9hYmNkZWZnaGlqa2xtbm9w in config"})
+    assert fossils[-1]["error"] == "[exit code: 1] decode failed for <长串> in config"
+    # 提到凭据（令牌、口令、带参数的地址）：正则兜不住所有写法，整条丢弃，只记事实
+    for text in ("[exit code: 1] Authorization: Bearer abc.def.ghi",
+                 "[exit code: 1] url: https://api.test/v1?token=s3cr3t-value&user=me",
+                 "[exit code: 7] password authentication failed for user 'deploy'"):
+        fossils = _run_with_journal(monkeypatch, tmp_path, {
+            "tool_name": "Bash", "tool_input": {"command": "x"}, "tool_response": text})
+        assert "error" not in fossils[-1] and fossils[-1].get("error_dropped") is True, text
+    # 普通路径不算密钥
+    from redact import error_excerpt
+    text, dropped = error_excerpt("Error: no such file: /home/someone/.local/lib/python3.12/x")
+    assert not dropped and text.endswith("python3.12/x")
+    assert error_excerpt(None) == ("", False)
+    assert error_excerpt("x" * 500)[0] == "x" * 200

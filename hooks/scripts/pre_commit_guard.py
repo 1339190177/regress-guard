@@ -1106,6 +1106,21 @@ def main():
                 pass  # 子仓扫描是增强：失败回到仅工作区仓（老行为）
         return base
 
+    def _staged_unfiltered():
+        """未过滤的暂存清单（工作区仓加相关子仓）。批243：_staged_list 会滤掉测试
+        文件——判断「这批带没带测试」必须看原始清单，否则带了测试也照样提示。"""
+        raw = [s.replace(os.sep, "/") for s in get_staged_files(project_dir)]
+        for sub in _relevant_subrepos():
+            try:
+                r = subprocess.run(["git", "-C", sub, "diff", "--cached", "--name-only"],
+                                   capture_output=True, text=True, timeout=10)
+                if r.returncode == 0:
+                    raw += [ln.strip().replace(os.sep, "/")
+                            for ln in r.stdout.splitlines() if ln.strip()]
+            except Exception:
+                pass
+        return raw
+
     if mine:
         def _attribute_mine(mine_list, staged):
             """归因（v1.86.2，088）：多活跃清单在场按 staged 交集选归因者。
@@ -1586,6 +1601,24 @@ def main():
             emit_block(msg)
         else:
             emit_warn(msg)
+
+    # v2.8.40 批243：修 bug 的批次不带回归测试——只提示不拦（第 3 批预审转来的顾问建议）。
+    # 修 bug 却不带回归测试危害最大，而成本只是一条测试。不拦的理由：测试与实现写在
+    # 同一个提交里时红证配不上对，硬拦会让豁免泛滥——先提示，豁免率过三成再议。
+    # 「修 bug」靠需求文本里的词认：漏认只是少一句提示。
+    try:
+        _bugfix = bool(re.search(r"修复|修\s*bug|bug\s*修复|缺陷|根治|修正",
+                                 str((parse_frontmatter(manifest) or {}).get("requirement") or "")))
+        _has_test = any(re.search(r"(^|/)(tests?|spec|__tests__)/|(^|/)test_[^/]*\.py$|_test\.py$"
+                                  r"|\.test\.|\.spec\.", s) for s in _staged_unfiltered())
+        if _bugfix and not _has_test:
+            record(regress_dir, "note", manifest_id, note="bugfix_without_test")
+            print("REGRESS-GUARD (note): 这批的需求写着修 bug，但暂存里没有测试文件——"
+                  "修 bug 却不带回归测试，下次同一个 bug 还会回来。建议补一条能在旧代码上"
+                  "变红的测试（/regress-verify 的传感器标定一节有红证工具）。不拦，留痕。",
+                  file=sys.stderr)
+    except Exception:
+        pass    # 提示是增强
 
     # ─── 5.5 脆弱点挂牌检查（公理一：未挂牌的脆弱点才是真正的未知风险）──
     fps = get_fragile_points(manifest)

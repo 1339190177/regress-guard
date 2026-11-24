@@ -891,6 +891,83 @@ def format_entry_echo(echo):
             f"｜点名后仍被拦 {echo['still_blocked']} 次{tail}｜规律命中合计 {echo['rule_hits']} 次")
 
 
+# ─── v2.8.40（批243）提交信息机器生成 ─────────────────────────────────
+PENDING_COUNTS = "（套件计数待门禁实测后补在行尾）"
+
+
+def _active_for_session(regress_dir):
+    """进行中的清单；多份时优先盖着本会话戳的。没有返回 None。"""
+    from manifest_parser import parse_frontmatter
+    import glob
+    sid = _current_session_id()
+    best, best_owned = None, None
+    for path in sorted(glob.glob(os.path.join(regress_dir, "manifests", "*.md")),
+                       reverse=True):
+        try:
+            data = parse_frontmatter(path) or {}
+        except Exception:
+            continue
+        if not isinstance(data, dict) or data.get("status") not in ("in-progress", "verifying"):
+            continue
+        if best is None:
+            best = path
+        if sid and sid in str(data.get("session") or "") and best_owned is None:
+            best_owned = path
+    return best_owned or best
+
+
+def commitmsg(regress_dir, repo_dir=None, now=None):
+    """按进行中的清单与测试缓存拼一条提交信息（批243）。
+
+    自仓 285 次拦截里，提交信息三条规则（缺清单号、计数不符、缺计数）与复合暂存
+    共 131 次——清单号与测试计数都是机器手里现成的数据，却让人每次手抄，抄错再被拦。
+    这里把它们拼成一条可直接用的。不自动提交：用不用是人或 AI 的事。
+
+    计数取自测试缓存里本树的通过结果（lookup 自带时效，过期即视为没有）；没有就不编
+    数字，注明待补——缓存里的数是某一刻的实测，门禁以当轮为准，所以带上它的时刻。
+    需求首句过同一套脱敏并压成单行（它会被写进 git 历史）。
+    返回 {"message", "manifest", "counts"} 或 {"error"}。"""
+    from manifest_parser import get_all_changed_files, parse_frontmatter
+    from redact import redact
+    path = _active_for_session(regress_dir)
+    if not path:
+        return {"error": "没有进行中的清单——先立清单（/regress-plan）或走 /regress-quick"}
+    try:
+        data = parse_frontmatter(path) or {}
+    except Exception:
+        data = {}
+    mid = str(data.get("id") or os.path.basename(path))
+    requirement = redact(" ".join(str(data.get("requirement") or "").split()))
+    first = re.split(r"[。；;]", requirement, 1)[0].strip()[:60] or "（需求为空）"
+    try:
+        n_changes = len(get_all_changed_files(path))
+    except Exception:
+        n_changes = len(data.get("planned_changes") or [])
+    counts, cache_at = None, ""
+    try:
+        from test_cache import lookup
+        hit = lookup(repo_dir or os.getcwd(), regress_dir)
+        if hit:
+            result = hit.get("result") or {}
+            if result.get("total"):
+                counts = f"{result.get('passed')}/{result.get('total')}"
+                cache_at = datetime.fromtimestamp(float(hit.get("ts") or 0)).strftime("%m-%d %H:%M")
+    except Exception:
+        counts = None    # 缓存是优化位：读不到就少一段计数
+    body = f"{mid}：{first}\n\n改动点 {n_changes} 处；验收标准与证据见清单。"
+    if counts:
+        body += f"（测试计数取自 {cache_at} 的缓存，门禁以当轮实测为准）\n；{counts}"
+    else:
+        body += PENDING_COUNTS
+    return {"message": body, "manifest": mid, "counts": counts}
+
+
+def format_commitmsg(data):
+    if "error" in data:
+        return data["error"]
+    return data["message"]
+
+
 def format_signals(regress_dir, days=30):
     from gate_registry import HINTS
     g = gate_signals(regress_dir)
@@ -1427,6 +1504,10 @@ if __name__ == "__main__":
     elif cmd == "fields":
         # 批242：字段衰变报告——清单的每个字段与小节填了多少，冷的标冷
         print(format_field_usage(regress_dir))
+    elif cmd == "commitmsg":
+        # 批243：按进行中的清单与测试缓存拼一条可用的提交信息
+        import sys as _sys
+        print(format_commitmsg(commitmsg(regress_dir, _sys.argv[3] if len(_sys.argv) > 3 else None)))
     if cmd == "summary":
         s = summarize(regress_dir)
         print(json.dumps(s, ensure_ascii=False, indent=2))

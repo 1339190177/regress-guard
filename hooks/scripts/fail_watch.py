@@ -115,7 +115,24 @@ def main():
             f.write(json.dumps(event, ensure_ascii=False) + "\n")
     except (IOError, OSError):
         pass
-    journal_append("tool_fail", tool=tool, sig=event["sig"])  # 化石入地层
+    # v2.8.40 批243：错误摘录——此前化石只记「哪个工具、哪个文件」，没记「报了什么」：
+    # 163 条失败里 121 条是 Edit 失败、最大单一目标是清单文件自己，至今归不了因。
+    # 摘录过脱敏（lib/redact.py），没脱净就整条丢弃，只记「丢弃过」这个事实。
+    extra = {}
+    raw_err = resp if isinstance(resp, str) else ""
+    for _key in ("error", "tool_error", "message"):
+        if not raw_err and isinstance(data.get(_key), str):
+            raw_err = data[_key]
+    try:
+        from redact import error_excerpt
+        excerpt, dropped = error_excerpt(raw_err)
+    except Exception:
+        excerpt, dropped = "", False
+    if excerpt:
+        extra["error"] = excerpt
+    elif dropped:
+        extra["error_dropped"] = True
+    journal_append("tool_fail", tool=tool, sig=event["sig"], **extra)  # 化石入地层
     sys.exit(0)
 
 

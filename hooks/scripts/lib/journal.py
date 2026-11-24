@@ -13,6 +13,8 @@ append-only 地埋进项目 .regress/journal/events.jsonl，随 git 入库。
 """
 import os
 import json
+import re
+import sys
 from datetime import datetime
 
 # 单字段截断上限（防一条超大报错撑爆地层）
@@ -20,6 +22,44 @@ _FIELD_CAP = 400
 # v2.0.0（批162）产物 schema 契约：写侧立桩，读侧宽容（旧行=无版本照读）。
 # 格式变更时 bump 此号并补考古夹具（tests/fixtures/archaeology/）。
 SCHEMA_VERSION = 1
+
+# v2.8.40（批243）kind 的形态契约。此前 kind 没有任何约束——真实项目的地层里
+# 出现过把「--help」和整句话当 kind 的行，读侧按 kind 聚合时它们各成一桶。
+# 硬拦的只有明显不是标识符的形态；核心种类登记在册只为读数（哪些从没人用过、
+# 哪些是野生的）。不做全量白名单：每个新批都要改注册表，那种注册表必然漂移。
+_KIND_RE = re.compile(r"^[a-z][a-z0-9_]{1,48}$")
+CORE_KINDS = frozenset((
+    "tool_fail", "risk_action", "user_constraint", "user_correction", "correction_disposition",
+    "plan_created", "plan_refined", "plan_advisor_review", "plan_approved", "plan_cancelled",
+    "plan_revived", "provisional_start", "task_done", "task_blocked", "task_unblocked",
+    "assumption_broken", "human_check", "design_rejected", "advisor_adoption", "entry_report",
+    "signal_demoted", "signal_revived", "red_proof", "cron_change", "valve_token_used",
+    "agent_dispatch", "note", "decision", "bugfix", "case_closed", "specimen",
+    "ops_note", "dsh_health", "frontier_scan", "critic_findings", "critic_rebuttal",
+    "experiment_result", "stop_continue", "risk", "audit",
+))
+
+
+def kind_problem(kind):
+    """kind 不合规时返回一句原因；合规返回空串。"""
+    kind = str(kind)
+    if not kind:
+        return "是空的"
+    if not _KIND_RE.match(kind):
+        return ("不是合法标识符——须小写字母开头，只含小写字母、数字、下划线，2 到 48 字符")
+    return ""
+
+
+def kind_kinds(project_dir):
+    """地层里每种 kind 的条数。返回 {"registered": {kind: n}, "unregistered": {kind: n}}。"""
+    registered, unregistered = {}, {}
+    for e in load_journal(project_dir):
+        k = e.get("kind")
+        if not isinstance(k, str):
+            continue
+        table = registered if k in CORE_KINDS else unregistered
+        table[k] = table.get(k, 0) + 1
+    return {"registered": registered, "unregistered": unregistered}
 
 
 def _find_project_dir(start_dir=None):
@@ -57,9 +97,15 @@ def journal_append(kind, start_dir=None, **fields):
     """
     if os.environ.get("REGRESS_JOURNAL", "").lower() in ("off", "0", "false"):
         return False
+    problem = kind_problem(kind)
+    if problem:
+        print(f"journal: 拒绝写入——kind「{str(kind)[:60]}」{problem}"
+              "（合规示例：task_done、plan_approved、user_correction）", file=sys.stderr)
+        return False
     project_dir = _find_project_dir(start_dir)
     if not project_dir:
         return False
+    unregistered = str(kind) not in CORE_KINDS
     event = {
         "ts": datetime.now().isoformat(),
         "kind": kind,
@@ -70,6 +116,11 @@ def journal_append(kind, start_dir=None, **fields):
             or "default"
         ),
     }
+    if unregistered:
+        # 照常写入并带标记；命令行里顺口提一句，让新词在诞生处留痕
+        event["kind_unregistered"] = True
+        print(f"journal: 提示——kind「{kind}」不在已登记的核心种类里（照常写入并带标记；"
+              "按批复核时决定收编还是改名）", file=sys.stderr)
     for k, v in fields.items():
         if isinstance(v, str):
             v = v[:_FIELD_CAP]
@@ -227,8 +278,22 @@ if __name__ == "__main__":
         except json.JSONDecodeError as _e:
             print(f"json 字段解析失败: {_e}", file=sys.stderr)
             sys.exit(2)
+        _problem = kind_problem(sys.argv[3])
+        if _problem:
+            print(f"journal: 拒绝写入——kind「{sys.argv[3][:60]}」{_problem}"
+                  "（合规示例：journal.py . add task_done '{\"manifest_id\":\"R1\"}'）",
+                  file=sys.stderr)
+            sys.exit(2)
         print(json.dumps({"ok": journal_append(sys.argv[3], start_dir=_d, **_fields)},
                          ensure_ascii=False))
+    elif _cmd == "kinds":
+        # 批243：地层里每种 kind 的条数——已登记的与野生的分开列
+        _kinds = kind_kinds(_d)
+        for _table, _mark in (("registered", "  "), ("unregistered", "野")):
+            for _k, _n in sorted(_kinds[_table].items(), key=lambda kv: -kv[1]):
+                print(f"  {_mark} {_k} ×{_n}")
+        if not _kinds["registered"] and not _kinds["unregistered"]:
+            print("  （地层为空）")
     elif _cmd == "ack-corrections":
         # journal.py <dir> ack-corrections '{"how":"advisor|self|not_correction","upto":"...","note":"..."}'
         # 批量确认（v1.94.0，122）：一行打完。how 语义：advisor=已对质顾问 /

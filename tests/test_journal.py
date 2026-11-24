@@ -455,3 +455,72 @@ def test_read_verbs_accept_regress_dir(tmp_path):
         by_root = _run(proj, verb)
         by_regress = _run(os.path.join(proj, ".regress"), verb)
         assert by_root == by_regress and by_root[key] > 0, verb
+
+
+# ─── v2.8.40（批243）：kind 的形态契约 ────────────────────────────────
+# 标本：真实项目的地层里出现过把「--help」和整句话当 kind 的行，读侧按 kind
+# 聚合时它们各成一桶。硬拦的只有明显不是标识符的形态；未登记的照常写入并带标记。
+
+import journal as _journal  # noqa: E402
+
+JOURNAL_CLI = os.path.join(LIB, "lib", "journal.py")
+
+
+def _jcli(proj, *args):
+    env = {**os.environ, "REGRESS_JOURNAL": "on", "PYTHONUTF8": "1"}
+    p = subprocess.run([sys.executable, JOURNAL_CLI, str(proj), *args],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       env=env, timeout=15)
+    return p.returncode, p.stdout, p.stderr
+
+
+def _events_file(proj):
+    return os.path.join(str(proj), ".regress", "journal", "events.jsonl")
+
+
+def test_kind_shape_is_enforced(tmp_path):
+    proj = tmp_path / "proj"
+    (proj / ".regress").mkdir(parents=True)
+    for bad in ("--help", "Task Done", "修好了", "x", "a" * 60, "9lives", "plan-approved",
+                "带 空格的", "task.done"):
+        rc, out, err = _jcli(proj, "add", bad, "{}")
+        assert rc == 2, (bad, out, err)
+        assert "拒绝写入" in err and "task_done" in err, (bad, err)   # 回显合规示例，防空转
+    assert not os.path.exists(_events_file(proj)), "不合规的一个字节都不落盘"
+    rc, out, err = _jcli(proj, "add", "task_done", '{"manifest_id":"R1"}')
+    assert rc == 0 and '"ok": true' in out, (out, err)
+    assert _journal.journal_append("also bad", manifest_id="R1") is False
+
+
+def test_every_core_kind_passes_its_own_shape_gate(tmp_path):
+    """登记在册的种类必须全部过得了形态门——否则校验一上线，地层就少记一类事件。"""
+    assert len(_journal.CORE_KINDS) > 20
+    for kind in _journal.CORE_KINDS:
+        assert _journal.kind_problem(kind) == "", kind
+
+
+def test_unregistered_kind_is_flagged_not_refused(tmp_path):
+    proj = tmp_path / "proj"
+    (proj / ".regress").mkdir(parents=True)
+    rc, out, err = _jcli(proj, "add", "brand_new_thing", '{"manifest_id":"R1"}')
+    assert rc == 0 and '"ok": true' in out, (out, err)
+    assert "不在已登记" in err                       # 诞生处留痕，但不拦
+    rc, out, err = _jcli(proj, "add", "task_done", '{"manifest_id":"R1"}')
+    assert rc == 0 and "不在已登记" not in err
+    events = load_journal(str(proj))
+    assert [e["kind"] for e in events] == ["brand_new_thing", "task_done"]
+    assert events[0].get("kind_unregistered") is True
+    assert "kind_unregistered" not in events[1]
+
+
+def test_kinds_verb_lists_registered_and_not(tmp_path, capsys):
+    proj = tmp_path / "proj"
+    (proj / ".regress").mkdir(parents=True)
+    for kind in ("task_done", "task_done", "wild_one"):
+        _jcli(proj, "add", kind, "{}")
+    kinds = _journal.kind_kinds(str(proj))
+    assert kinds == {"registered": {"task_done": 2}, "unregistered": {"wild_one": 1}}
+    p = subprocess.run([sys.executable, JOURNAL_CLI, str(proj), "kinds"],
+                       capture_output=True, text=True, encoding="utf-8",
+                       env=dict(os.environ, PYTHONUTF8="1", REGRESS_JOURNAL="on"), timeout=15)
+    assert "task_done ×2" in p.stdout and "野 wild_one ×1" in p.stdout

@@ -884,3 +884,71 @@ def test_entry_echo_counts_unconsumed_reports(tmp_path):
     (empty / ".regress" / "manifests").mkdir(parents=True)
     _mf(empty / ".regress" / "manifests", "a.md", "---\nid: A\n---\n# A\n")
     assert "准入回执" not in h.format_field_usage(str(empty / ".regress"))
+
+
+# ─── v2.8.40（批243）：提交信息机器生成 ─────────────────────────────────
+# 标本：自仓 285 次拦截里，提交信息三条规则（缺清单号、计数不符、缺计数）与
+# 复合暂存共 131 次——清单号与测试计数都是机器手里现成的数据，却让人手抄。
+
+_ACTIVE = """---
+id: REGRESS-2026-777
+requirement: "修复登录超时。顺便整理注释"
+status: in-progress
+tier: M
+rollback: git revert
+planned_changes:
+  - id: F1
+    file: src/a.py
+    type: method-logic
+  - id: F2
+    file: tests/test_a.py
+    type: test
+actual_changes: []
+---
+"""
+
+
+def _repo_with_manifest(tmp_path, status="in-progress"):
+    import subprocess as sp
+    proj = tmp_path / "repo"
+    (proj / "src").mkdir(parents=True)
+    (proj / "src" / "a.py").write_text("x = 1\n", encoding="utf-8")
+    sp.run(["git", "init", "-q"], cwd=str(proj), check=True)
+    sp.run(["git", "add", "-A"], cwd=str(proj), check=True)
+    rg = proj / ".regress"
+    (rg / "manifests").mkdir(parents=True)
+    (rg / "manifests" / "R777.md").write_text(
+        _ACTIVE.replace("status: in-progress", f"status: {status}"), encoding="utf-8")
+    return proj, str(rg)
+
+
+def test_commitmsg_composes_from_active_manifest(tmp_path):
+    """清单号、需求首句、改动点数、缓存里的实测计数（带缓存时刻）。"""
+    import test_cache
+    proj, rg = _repo_with_manifest(tmp_path)
+    assert test_cache.record(str(proj), rg, {"status": "pass", "runner": "pytest",
+                                             "passed": 3, "total": 4}) is True
+    data = h.commitmsg(rg, str(proj))
+    msg = data["message"]
+    assert data["manifest"] == "REGRESS-2026-777" and data["counts"] == "3/4"
+    assert msg.startswith("REGRESS-2026-777：修复登录超时")
+    assert "顺便整理注释" not in msg, "只取需求的第一句"
+    assert "改动点 2 处" in msg and "缓存" in msg
+    # 门禁自己的三条信息规则：有清单号、行尾是「；N/N」、不含尖括号
+    assert msg.endswith("；3/4") and "<" not in msg and ">" not in msg
+
+
+def test_commitmsg_without_cache_omits_counts(tmp_path):
+    """缓存里没有本树的通过结果就不编数字；没有进行中的清单如实说。"""
+    proj, rg = _repo_with_manifest(tmp_path)
+    msg = h.commitmsg(rg, str(proj))["message"]
+    assert h.PENDING_COUNTS in msg
+    assert not h.re.search(r"；\d+/\d+\s*$", msg), "没有实测结果就不许带行尾计数"
+    import subprocess as sp
+    p = sp.run([sys.executable, os.path.abspath(h.__file__), rg, "commitmsg", str(proj)],
+               capture_output=True, text=True, encoding="utf-8",
+               env=dict(os.environ, PYTHONUTF8="1"), timeout=30)
+    assert "REGRESS-2026-777：修复登录超时" in p.stdout and h.PENDING_COUNTS in p.stdout
+    _repo_with_manifest(tmp_path / "done", status="done")
+    data = h.commitmsg(str(tmp_path / "done" / "repo" / ".regress"))
+    assert "没有进行中的清单" in data["error"] and h.format_commitmsg(data) == data["error"]

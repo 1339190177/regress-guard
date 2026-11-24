@@ -1483,6 +1483,53 @@ def test_correction_acked_not_recorded(project):
                    for e in read_history(project))
 
 
+# ─── v2.8.40（批243）：修 bug 的批次不带回归测试——只提示不拦 ──────────
+
+def _bugfix_manifest(with_test):
+    body = _M_FULL.replace("id: R1", "id: R1\nrequirement: 修复登录超时问题")
+    if with_test:
+        body = body.replace(
+            '    type: method-logic\nactual_changes: []',
+            '    type: method-logic\n  - id: F2\n    file: "tests/test_login.py"\n'
+            '    type: test\nactual_changes: []')
+    return body
+
+
+def test_bugfix_without_test_is_nudged_not_blocked(project):
+    """需求写着修 bug、暂存里没有测试文件：一行提示加一条留痕，提交照常走完。"""
+    _passing_runner(project)
+    _write_manifest(project, _bugfix_manifest(False) + _ACC_OK)
+    _stage(project, "src/app.js", "x = 2\n")
+    code, err, _ = run_guard("git commit -m 改动（R1）；1/1", project)
+    assert code == 0, err
+    assert "修 bug" in err and "暂存里没有测试文件" in err and "不拦" in err
+    assert any(e.get("event") == "note" and e.get("note") == "bugfix_without_test"
+               for e in read_history(project))
+
+
+def test_bugfix_nudge_silent_when_test_staged(project):
+    """带了测试文件，或者需求根本不是修 bug：不提示。"""
+    _passing_runner(project)
+    _write_manifest(project, _bugfix_manifest(True) + _ACC_OK)
+    (project / "tests").mkdir()
+    (project / "tests" / "test_login.py").write_text("def test_ok():\n    assert True\n",
+                                                     encoding="utf-8")
+    _stage(project, "src/app.js", "x = 3\n")
+    _stage(project, "tests/test_login.py", "def test_ok():\n    assert True\n")
+    code, err, _ = run_guard("git commit -m 改动（R1）；2/2", project)   # 夹具 1 条 + 新测试 1 条
+    assert code == 0, err
+    assert "修 bug" not in err
+    # 需求里没有修 bug 的字样：把上一段留下的测试撤出暂存并删掉，再提交一次
+    import subprocess as sp
+    sp.run(["git", "reset", "-q"], cwd=str(project), check=True)
+    (project / "tests" / "test_login.py").unlink()
+    _write_manifest(project, _M_FULL + _ACC_OK)
+    _stage(project, "src/app.js", "x = 4\n")
+    code, err, _ = run_guard("git commit -m 改动（R1）；1/1", project)
+    assert code == 0, err
+    assert "修 bug" not in err
+
+
 # ─── v1.95.0（123）：跳过不算通过——分母收编+盖章拦截 ───
 
 def _skipping_runner(project):

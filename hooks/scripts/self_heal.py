@@ -76,6 +76,7 @@ REQUIRED_LIB_FILES = [
     "gate_registry.py",  # 批238：门禁与提示登记表（契约测试与读数动词共用）
     "gate_dormancy.py",  # 批239：门禁休眠与唤醒（缺失则门禁按不动作处理，照拦）
     "redproof.py",  # 批240：红证配对工具（显式调用的标定工具，不在钩子路径上）
+    "redact.py",  # 批243：脱敏（失败摘录与提交信息都过它；缺失时摘录整段不带、提交信息照出）
 ]
 REQUIRED_COMMANDS = [
     "regress-init", "regress-plan", "regress-track", "regress-verify",

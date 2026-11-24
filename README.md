@@ -159,6 +159,12 @@ changes until you `/regress-init`). Once a manifest is active:
   match the planned files. `history.py fields` reports how often each
   manifest field and section is actually filled, and whether the receipts
   it named were ever acted on.
+- **The machine writes what the machine knows**: `history.py commitmsg`
+  composes the commit message from the active manifest and the test cache
+  (never inventing counts), tool-failure fossils carry a redacted error
+  excerpt (anything that mentions credentials is dropped whole), journal
+  event names must look like identifiers, and a bug-fix commit that stages
+  no test gets a nudge on record — not a block.
 
 Note on `RG_*` env switches: hooks registered via `launcher.js` run in a
 **sanitized environment** (v1.69) — `RG_*`/`WECOM_*`/`GIT_*` variables set
@@ -227,7 +233,7 @@ MIT. Third-party: none at runtime (stdlib only).
 
 **实况（由 gen_reference.py 生成，勿手改本区）**
 
-- 命令：16 个 · hook 注册：12 个事件条目 · 测试函数：1277 个
+- 命令：16 个 · hook 注册：12 个事件条目 · 测试函数：1287 个
 
 | 命令 | 说明 |
 |---|---|
