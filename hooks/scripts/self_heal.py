@@ -75,6 +75,7 @@ REQUIRED_LIB_FILES = [
     "signal_ledger.py",  # 批238：提示计数账本（入口钩子记账；缺失则钩子不记账、照常输出）
     "gate_registry.py",  # 批238：门禁与提示登记表（契约测试与读数动词共用）
     "gate_dormancy.py",  # 批239：门禁休眠与唤醒（缺失则门禁按不动作处理，照拦）
+    "redproof.py",  # 批240：红证配对工具（显式调用的标定工具，不在钩子路径上）
 ]
 REQUIRED_COMMANDS = [
     "regress-init", "regress-plan", "regress-track", "regress-verify",
@@ -699,6 +700,18 @@ def _project_digest(max_lines=5):
         return None
 
     lines = []
+    # 批240：回路开路放在首行——门禁在这个项目最近是不是真的在验东西。标本：真实
+    # 项目 T 根 594 次零测试放行，一个多月没人发现。
+    try:
+        from history import loop_health
+        lh = loop_health(regress_dir)
+        if lh["state"] == "open":
+            why = "、".join(f"{k} {v}" for k, v in sorted(
+                lh["unverified_by"].items(), key=lambda kv: -kv[1])[:2])
+            lines.append(f"⚠️ 门禁回路开路：最近 {lh['window']} 次放行里只有 {lh['ran']} "
+                         f"次跑过测试（{why}）——接 test_runner.cmd 或提交前先立清单")
+    except Exception:
+        pass    # 读数是增强，读不出来就不提
     f3s = s.get("top_f3_files") or []
     if f3s:
         files = ", ".join(f"{f}({c})" for f, c in f3s[:2])

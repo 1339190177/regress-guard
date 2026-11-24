@@ -659,6 +659,60 @@ def _pct(value):
     return f"{value:.0%}" if isinstance(value, float) else "缺（零样本）"
 
 
+def loop_health(regress_dir, window=20, min_samples=5):
+    """回路闭合（v2.8.37 批240）——门禁在这个项目最近是不是真的在验东西。
+
+    盖章率回答「历史上有没有空转」，这里回答「现在有没有在验」：只看最近
+    window 次放行（commit_passed），数其中有多少真跑过测试（runner 不是 none，
+    或命中了测试缓存——命中说明同一棵树刚才被真跑过）。
+      closed   真跑占比不低于 80%
+      partial  介于两者之间
+      open     真跑占比不高于 20%
+      idle     放行不足 min_samples 次——样本不足，不下结论；不等于开路
+    没跑的按 note 分桶（no_active_manifest / quick_no_runner_exempt ……），下一步
+    该做什么就看这一栏。两条线是定的，不是测出来的：它们只影响读数与会话启动时的
+    一行提示，不拦任何东西。
+    标本：真实项目 T 根 594 次零测试放行，一个多月没人发现。
+    """
+    from collections import Counter
+    passes = [e for e in _sorted_events(regress_dir) if e.get("event") == "commit_passed"]
+    recent = passes[-window:]
+    n = len(recent)
+    if n < min_samples:
+        return {"state": "idle", "window": n, "ran": 0, "rate": None,
+                "span_days": None, "unverified_by": {}}
+
+    def _ran(e):
+        return (str(e.get("runner") or "none") not in ("", "none")) or bool(e.get("cached"))
+
+    ran = sum(1 for e in recent if _ran(e))
+    unverified = Counter(str(e.get("note") or "未注明") for e in recent if not _ran(e))
+    rate = ran / n
+    state = "closed" if rate >= 0.8 else ("open" if rate <= 0.2 else "partial")
+    t0, t1 = _parse_ts(recent[0].get("timestamp")), _parse_ts(recent[-1].get("timestamp"))
+    span = round((t1 - t0).total_seconds() / 86400, 1) if t0 and t1 else None
+    return {"state": state, "window": n, "ran": ran, "rate": rate,
+            "span_days": span, "unverified_by": dict(unverified)}
+
+
+def format_loop_health(regress_dir):
+    lh = loop_health(regress_dir)
+    why = "、".join(f"{k} {v}" for k, v in sorted(lh["unverified_by"].items(),
+                                                   key=lambda kv: -kv[1])[:3])
+    span = f"，跨 {lh['span_days']:g} 天" if lh["span_days"] is not None else ""
+    if lh["state"] == "idle":
+        return (f"回路闭合：样本不足（最近只有 {lh['window']} 次放行，不下结论——不等于开路）")
+    head = {"closed": "回路闭合：闭合", "partial": "回路闭合：部分开路",
+            "open": "回路闭合：⚠️ 开路"}[lh["state"]]
+    line = (f"{head}｜最近 {lh['window']} 次放行{span}，真跑测试 {lh['ran']} 次"
+            f"（{lh['rate']:.0%}）")
+    if why:
+        line += f"｜没跑的原因：{why}"
+    if lh["state"] == "open":
+        line += "——接 test_runner.cmd 显式声明测试命令，或提交前先立清单"
+    return line
+
+
 def format_signals(regress_dir, days=30):
     from gate_registry import HINTS
     g = gate_signals(regress_dir)
@@ -1189,6 +1243,9 @@ if __name__ == "__main__":
     elif cmd == "gates":
         # 批238：门禁登记表现打（给了有 history 的目录就并上本项目开火数）
         print(format_gate_registry(regress_dir))
+    elif cmd == "loophealth":
+        # 批240：回路闭合——门禁在这个项目最近是不是真的在验东西
+        print(format_loop_health(regress_dir))
     if cmd == "summary":
         s = summarize(regress_dir)
         print(json.dumps(s, ensure_ascii=False, indent=2))

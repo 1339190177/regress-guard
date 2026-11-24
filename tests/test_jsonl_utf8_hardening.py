@@ -37,19 +37,30 @@ def test_load_journal_survives_bad_bytes(tmp_path):
     assert kinds == ["ok", "ok2"], f"好行丢失: {kinds}"
 
 
-def test_history_and_pending_survive_bad_bytes(tmp_path):
-    """同族读点（history 双读法/pending）同抗性。"""
+def test_history_and_pending_survive_bad_bytes(tmp_path, monkeypatch):
+    """同族读点（history / pending）同抗性——直接调真实的读函数。
+
+    批240：旧写法在 history 没有 load_events 这个函数时，回退成断言 Python 自己
+    读文件不崩——被测代码根本没被碰到。这条用例在改动前的代码上也是绿的：
+    2026-11-24 的红证配对实验在自仓 142 条新增测试里找到的那一条空测试就是它。"""
     import history
-    hp = os.path.join(str(tmp_path), ".regress", "history.jsonl")
-    os.makedirs(os.path.dirname(hp), exist_ok=True)
-    with open(hp, "wb") as f:
+    import pending
+    rd = tmp_path / ".regress"
+    rd.mkdir()
+    with open(rd / "history.jsonl", "wb") as f:
         f.write(GOOD1 + BAD + GOOD2)
-    # 迭代读法（:104 族）
-    evs = history.load_events(str(tmp_path)) if hasattr(history, "load_events") else None
-    if evs is None:  # 函数名漂移时退而直测迭代路径不崩
-        with open(hp, encoding="utf-8", errors="replace") as f:
-            lines = [ln for ln in f if ln.strip()]
-        assert len(lines) == 3  # replace 语义：坏行变替换符行（json.loads 弃）
+    assert [e.get("kind") for e in history.load_history(str(rd))] == ["ok", "ok2"]
+    with open(rd / "history-archive.jsonl", "wb") as f:
+        f.write(GOOD2 + BAD + GOOD1)
+    assert [e.get("kind") for e in history._load_history_with_archive(str(rd))] == \
+        ["ok", "ok2", "ok2", "ok"]
+    ledger = tmp_path / "pending.jsonl"
+    with open(ledger, "wb") as f:
+        f.write(b'{"id": 1, "event": "blocked"}\n' + BAD
+                + b'{"id": 2, "event": "chat"}\n')
+    monkeypatch.setenv("RG_PENDING_LEDGER", str(ledger))
+    adds, _resolves = pending._load()
+    assert sorted(adds) == [1, 2]
 
 
 def test_plan_approve_survives_corrupt_journal(tmp_path):

@@ -77,6 +77,11 @@ python3 "<插件路径>/hooks/scripts/lib/history.py" .regress signals
 # 16. 每单摩擦（批238）：首次放行前拦截次数分布、零拦截首过率、三类拦截占比
 #     ——形式与卫生类占比高说明该做前馈（机器补写），不是继续靠拦
 python3 "<插件路径>/hooks/scripts/lib/history.py" .regress friction
+
+# 17. 回路闭合（批240）：最近 20 次放行里多少真跑过测试——盖章率答「历史上有没有
+#     空转」，这一行答「现在有没有在验」（标本：真实项目 T 根 594 次零测试放行，
+#     一个多月没人发现）。样本不足时不下结论，不等于开路
+python3 "<插件路径>/hooks/scripts/lib/history.py" .regress loophealth
 ```
 
 ## 输出格式
@@ -94,6 +99,7 @@ python3 "<插件路径>/hooks/scripts/lib/history.py" .regress friction
   bypass：<windows> 个窗（冷开 <cold>%｜写了原因 <why>%｜到期未还账 <unpaid>）
   信号：门禁评估 <n> 次｜开过火 <f> 种 / 零火 <z> 种｜退役候选 <c> 种｜入口提示短输入命中最高：<hint> <p>%
   摩擦：零拦截首过率 <fp>%｜拦截构成 形式 <f>% / 卫生 <h>% / 实质 <s>%
+  回路：闭合 | ⚠️ 开路（最近 <n> 次放行里真跑 <r> 次，没跑的原因：<bucket>）| 样本不足
 ```
 
 ## 解读要点

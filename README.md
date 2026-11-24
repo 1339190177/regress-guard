@@ -138,6 +138,12 @@ changes until you `/regress-init`). Once a manifest is active:
   stops being shown until it falls back — while still being counted. The
   three noisiest entry hints now only look at the user's own words, so
   analysis requests and feasibility questions no longer trigger them.
+- **Sensor calibration** answers two questions the gate never could: is it
+  actually verifying anything in this project (`history.py loophealth` —
+  how many of the recent passes really ran tests), and can the tests fail
+  at all (`lib/redproof.py` pairs each new test against the code before
+  its commit, in a network-less sandbox, and flags tests that pass both
+  ways yet assert nothing).
 
 Note on `RG_*` env switches: hooks registered via `launcher.js` run in a
 **sanitized environment** (v1.69) — `RG_*`/`WECOM_*`/`GIT_*` variables set
@@ -206,7 +212,7 @@ MIT. Third-party: none at runtime (stdlib only).
 
 **实况（由 gen_reference.py 生成，勿手改本区）**
 
-- 命令：16 个 · hook 注册：12 个事件条目 · 测试函数：1239 个
+- 命令：16 个 · hook 注册：12 个事件条目 · 测试函数：1250 个
 
 | 命令 | 说明 |
 |---|---|
