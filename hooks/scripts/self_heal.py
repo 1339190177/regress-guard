@@ -72,6 +72,8 @@ REQUIRED_LIB_FILES = [
     "host_env.py",  # 批166：宿主方言垫片（dsh 桥 session/工具名，部署对账卫兵点名入册）
     "provenance.py",  # 批233：装机来源追踪（install.py 与自愈共用；缺失则自愈按不脏放行升级）
     "bypass.py",  # 批236：赦免窗开窗 / 查账 / 还账（/regress-bypass 的执行面）
+    "gate_registry.py",  # 批238：门禁与提示登记表（契约测试与读数动词共用）
+    "signal_ledger.py",  # 批238：提示计数账本（入口钩子记账；缺失则钩子不记账、照常输出）
 ]
 REQUIRED_COMMANDS = [
     "regress-init", "regress-plan", "regress-track", "regress-verify",

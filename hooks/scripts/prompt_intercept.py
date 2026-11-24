@@ -6,6 +6,7 @@
   - 含模糊词 → 提醒歧义检测
   - 像"改/加/修"类变更 → 提醒先 /regress-plan
   - 重复提交（和上一条一样）→ 提醒可能重复
+  - 每条提醒记一次命中与展示（v2.8.35 批238：信号账本——只记数，不记文本）
 
 这是"需求进来时的第一道关口"。
 """
@@ -504,6 +505,38 @@ def _rule_recall_line(project_dir, prompt_text):
     return []
 
 
+def _find_regress_dir(start):
+    """从会话项目目录向上找最近一层 .regress（接入治理的判据）。找不到返回 None。"""
+    d = start
+    for _ in range(10):
+        cand = os.path.join(d, ".regress")
+        if os.path.isdir(cand):
+            return cand
+        parent = os.path.dirname(d)
+        if parent == d:
+            return None
+        d = parent
+    return None
+
+
+def _record_hint_signals(prompt_text, reminders, shown):
+    """提示计数账本（v2.8.35 批238）。一次输入记一行：输入数加一，每条命中的
+    提示命中加一，真的返回给会话了的展示再加一。只记提示号与计数，输入文本
+    一个字都不落盘（长短层只用来分层）。
+
+    没有提示也要记——否则「这条提示多久响一次」没有分母。
+    对不上登记表的提醒记 UNREGISTERED，契约测试负责判红。"""
+    pd = (os.environ.get("ZCODE_PROJECT_DIR")
+          or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
+    regress_dir = _find_regress_dir(pd)
+    if not regress_dir:
+        return False
+    from gate_registry import UNREGISTERED, hint_id_for
+    from signal_ledger import record_prompt
+    ids = [hint_id_for(r) or UNREGISTERED for r in reminders]
+    return record_prompt(regress_dir, ids, prompt_text, shown=shown)
+
+
 def main():
     ensure_utf8_stdio()  # 批191：cp936 流垫片（emoji/中文输出根治）
     raw = sys.stdin.read() if not sys.stdin.isatty() else ""
@@ -558,6 +591,12 @@ def main():
         parts.append("【regress-guard 需求入口检查】\n" + "\n".join(f"  {r}" for r in reminders))
     if parts:
         print(json.dumps({"additionalContext": "\n".join(parts)}, ensure_ascii=False))
+    # v2.8.35 批238：先输出后记账。记账是增强——取锁超时、没有 .regress、账本
+    # 损坏都不许影响上面已经输出的提示（顾问预审：入口是每条输入的必经点）。
+    try:
+        _record_hint_signals(prompt_text, reminders, shown=bool(parts))
+    except Exception:
+        pass
 
     sys.exit(0)
 

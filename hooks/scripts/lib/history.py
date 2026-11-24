@@ -456,11 +456,15 @@ def feature_fire_health(regress_dir, registry_path=None):
     import time as _time
     if registry_path is None:
         registry_path = os.path.join(regress_dir, "feature-registry.json")
+    # 批238：「缺失」与「损坏」分开报——此前一句 "missing or corrupt" 把
+    # 「路径传错」（传了项目根而不是 .regress 目录）也说成注册表坏了。
     try:
         with open(registry_path, encoding="utf-8") as f:
             registry = json.load(f)
-    except (IOError, OSError, json.JSONDecodeError):
-        return {"error": "registry missing or corrupt", "features": []}
+    except (IOError, OSError):
+        return {"error": "missing", "registry_path": registry_path, "features": []}
+    except json.JSONDecodeError:
+        return {"error": "corrupt", "registry_path": registry_path, "features": []}
     # v1.88.2（101）双文件折叠：journal 条目按 kind 归一为 event 并入事件流
     # （v1.74 遥测双文件概念在探针面的兑现）——marker 谓词不变，只扩事件源。
     events = load_history(regress_dir)
@@ -525,6 +529,207 @@ def feature_fire_health(regress_dir, registry_path=None):
                      "days_since": round(days_since, 1) if days_since else None,
                      "fires": fires, "status": status})
     return {"features": rows}
+
+
+# ─── v2.8.35（批238）信号账本：逐门禁、逐提示、每单摩擦 ───────────────
+# 读数层：只聚合不动作。衰减律（退役/降级）另批。
+
+_GATE_EVENTS = ("commit_passed", "commit_blocked", "commit_warned")
+
+
+def _sorted_events(regress_dir):
+    events = [e for e in _load_history_with_archive(regress_dir) if isinstance(e, dict)]
+    return sorted(events, key=lambda e: str(e.get("timestamp") or ""))
+
+
+def gate_signals(regress_dir):
+    """逐门禁信号账本：每条登记过的拦截原因在本项目开了几次火。
+
+    数据直接取自既有 history 事件（live+归档全窗口），不另记账——history
+    已经逐条记了每次拦截的原因，再记一遍是第二份真相。
+
+    - base_rate：开火数 ÷ 门禁评估次数。分母只数门禁自己发的事件
+      （commit_passed / commit_blocked / commit_warned）——提交观测、纠正提醒
+      一类的旁路事件不是「门禁评估了一次提交」，混进来会把基率摊薄。
+    - retire_candidate：零火、观测窗已过该类别的退役期、且门禁至少评估过一次。
+      退役期 0（safety）永不为候选。只是候选——动作归衰减律。
+    - 观测窗：最早一条门禁事件到最近一条的天数。
+    """
+    from collections import Counter
+    from gate_registry import GATES, gate_meta
+    events = [e for e in _sorted_events(regress_dir) if e.get("event") in _GATE_EVENTS]
+    commits = len(events)
+    span_days = 0.0
+    if events:
+        t0 = _parse_ts(events[0].get("timestamp"))
+        t1 = _parse_ts(events[-1].get("timestamp"))
+        if t0 is not None and t1 is not None:
+            span_days = max(0.0, (t1 - t0).total_seconds() / 86400)
+    fires, first, last = Counter(), {}, {}
+    for e in events:
+        if e.get("event") != "commit_blocked":
+            continue
+        reason = str(e.get("reason") or "")
+        if not reason:
+            continue
+        fires[reason] += 1
+        first.setdefault(reason, str(e.get("timestamp")))
+        last[reason] = str(e.get("timestamp"))
+    rows = []
+    for rid in sorted(set(GATES) | set(fires)):
+        meta = gate_meta(rid)
+        n = int(fires.get(rid, 0))
+        retire_days = int(meta["retire_days"])
+        rows.append({
+            "id": rid, "registered": rid in GATES, "klass": meta["klass"],
+            "what": meta["what"], "escape": meta["escape"], "retire_days": retire_days,
+            "fires": n, "base_rate": (n / commits) if commits else None,
+            "first": first.get(rid), "last": last.get(rid),
+            "status": "firing" if n else "zero-fire",
+            "retire_candidate": bool(n == 0 and commits > 0 and retire_days > 0
+                                     and span_days >= retire_days),
+        })
+    by_class = Counter()
+    for reason, n in fires.items():
+        by_class[gate_meta(reason)["klass"]] += n
+    return {"commits": commits, "span_days": round(span_days, 1),
+            "gates": rows, "blocks_by_class": dict(by_class)}
+
+
+def hint_signals(regress_dir, days=30):
+    """逐提示信号账本：数据取自 signal-ledger.json 的按天桶。"""
+    from signal_ledger import rates
+    return rates(regress_dir, days=days)
+
+
+def friction(regress_dir, days=None):
+    """每单摩擦：一张清单从开工到首次放行被拦了几次、拦在哪一类。
+
+    「门禁有没有用」和「门禁有多吵」是两个问题。实质类拦截多说明门禁在
+    拦真东西；形式类占大头说明该做前馈（机器补写），而不是继续靠拦。
+    - dist：首次放行前的拦截次数分布（5 = 五次及以上，封顶）。
+    - first_pass_rate：零拦截直接放行的清单占比。
+    - by_class / class_share：窗口内全部拦截（含无清单归属的）按登记类别计数。
+    """
+    from collections import Counter, defaultdict
+    from datetime import timedelta
+    from gate_registry import gate_meta
+    events = _sorted_events(regress_dir)
+    if days:
+        cutoff = (datetime.now() - timedelta(days=days)).isoformat()
+        events = [e for e in events if str(e.get("timestamp") or "") >= cutoff]
+    by_manifest = defaultdict(list)
+    for e in events:
+        mid = str(e.get("manifest_id") or "")
+        if mid:
+            by_manifest[mid].append(e)
+    dist = Counter()
+    blocks_before = 0
+    for lst in by_manifest.values():
+        blocks = 0
+        passed = False
+        for e in lst:
+            ev = e.get("event")
+            if ev == "commit_passed":
+                passed = True
+                break
+            if ev == "commit_blocked":
+                blocks += 1
+        if passed:
+            dist[min(blocks, 5)] += 1
+            blocks_before += blocks
+    total = sum(dist.values())
+    by_class = Counter()
+    for e in events:
+        if e.get("event") == "commit_blocked" and e.get("reason"):
+            by_class[gate_meta(e.get("reason"))["klass"]] += 1
+    blocks_total = sum(by_class.values())
+    return {
+        "window_days": days,
+        "manifests_passed": total,
+        "dist": {str(k): dist.get(k, 0) for k in range(6)},
+        "first_pass_rate": (dist.get(0, 0) / total) if total else None,
+        "blocks_before_first_pass": blocks_before,
+        "by_class": dict(by_class),
+        "class_share": ({k: v / blocks_total for k, v in by_class.items()} if blocks_total else {}),
+    }
+
+
+def _pct(value):
+    return f"{value:.0%}" if isinstance(value, float) else "缺（零样本）"
+
+
+def format_signals(regress_dir, days=30):
+    from gate_registry import HINTS
+    g = gate_signals(regress_dir)
+    h = hint_signals(regress_dir, days=days)
+    lines = [f"信号账本：门禁评估 {g['commits']} 次（观测窗 {g['span_days']:g} 天）"]
+    comp = "、".join(f"{k} {v}" for k, v in sorted(g["blocks_by_class"].items()))
+    lines.append("  拦截构成：" + (comp or "无拦截"))
+    fired = sorted((r for r in g["gates"] if r["fires"]), key=lambda r: -r["fires"])
+    lines.append("  开过火的门禁：" + ("" if fired else "无"))
+    for r in fired:
+        rate = f"{r['base_rate']:.1%}" if r["base_rate"] is not None else "—"
+        lines.append(f"    {r['fires']:>4} 次（{rate}）[{r['klass']}] {r['id']}——{r['what']}")
+    zero = [r["id"] for r in g["gates"] if not r["fires"]]
+    lines.append(f"  零火：{len(zero)} 条" + (f"（{'、'.join(zero)}）" if zero else ""))
+    cand = [r["id"] for r in g["gates"] if r["retire_candidate"]]
+    lines.append("  退役候选（零火且观测窗已过退役期，动作归衰减律）："
+                 + ("、".join(cand) if cand else "无"))
+    unreg = [r["id"] for r in g["gates"] if not r["registered"]]
+    if unreg:
+        lines.append("  ⚠️ 未登记的拦截原因：" + "、".join(unreg))
+    p = h["prompts"]
+    lines.append(f"  入口提示（近 {h['days']} 天，{h['days_covered']} 天有数）："
+                 f"短输入 {p.get('short', 0)} 条、长输入 {p.get('long', 0)} 条")
+    if not h["hints"]:
+        lines.append("    暂无命中记录")
+    for hid, row in sorted(h["hints"].items(), key=lambda kv: -(kv[1]["short"]["would"])):
+        desc = HINTS.get(hid, ("", "未登记"))[1]
+        parts = []
+        for s in ("short", "long"):
+            w = row[s]["would"]
+            rate = row[s]["would_rate"]
+            shown = row[s]["shown"]
+            parts.append(f"{s} 命中 {w}（{_pct(rate) if rate is not None else '—'}，展示 {shown}）")
+        lines.append(f"    [{hid}] {desc}：" + "；".join(parts))
+    return "\n".join(lines)
+
+
+def format_friction(regress_dir, days=None):
+    f = friction(regress_dir, days=days)
+    scope = f"近 {days} 天" if days else "全窗口"
+    lines = [f"每单摩擦（{scope}）：有过放行的清单 {f['manifests_passed']} 份",
+             "  首次放行前拦截次数分布：" + " / ".join(
+                 f"{k}{'+' if k == '5' else ''} 次 {v}" for k, v in f["dist"].items() if v),
+             f"  零拦截首过率：{_pct(f['first_pass_rate'])}",
+             f"  首次放行前累计被拦 {f['blocks_before_first_pass']} 次"]
+    if f["class_share"]:
+        lines.append("  全部拦截按类别：" + "、".join(
+            f"{k} {f['by_class'].get(k, 0)}（{v:.0%}）" for k, v in sorted(f["class_share"].items())))
+    else:
+        lines.append("  全部拦截按类别：无拦截")
+    lines.append("  形式与卫生类占比高 → 该做前馈（机器补写），不是继续靠拦")
+    return "\n".join(lines)
+
+
+def format_gate_registry(regress_dir=None):
+    """登记表现打。给了 regress_dir 就并上本项目的开火数。"""
+    from gate_registry import GATES
+    fire_by_id = {}
+    if regress_dir and os.path.isdir(regress_dir):
+        fire_by_id = {r["id"]: r["fires"] for r in gate_signals(regress_dir)["gates"]}
+    order = {"safety": 0, "form": 1, "hygiene": 2}
+    lines = ["门禁登记表（拦什么 / 逃生口 / 退役期；标本按拦截话术转写，未逐条回溯）"]
+    for rid in sorted(GATES, key=lambda k: (order[GATES[k]["klass"]], k)):
+        meta = GATES[rid]
+        fires = fire_by_id.get(rid)
+        tail = f"｜本项目开火 {fires} 次" if fires is not None else ""
+        retire = "永不休眠" if not meta["retire_days"] else f"{meta['retire_days']} 天"
+        lines.append(f"  [{meta['klass']}] {rid}（退役期 {retire}{tail}）")
+        lines.append(f"      拦什么：{meta['what']}")
+        lines.append(f"      逃生口：{meta['escape']}")
+    return "\n".join(lines)
 
 
 def incremental_opportunities(regress_dir):
@@ -940,10 +1145,31 @@ def slo_summary(regress_dir):
     return out
 
 
+def _resolve_regress_dir(path):
+    """命令行入口同时接受项目根与 .regress 目录（批238）。
+
+    标本：特性零火探测被喂了项目根，报的却是「注册表缺失/损坏」——读侧动词
+    只认 .regress 目录这件事只写在调用惯例里。项目根下有 .regress 就替调用方
+    补上；没有就原样返回，由各动词按「缺」处理。"""
+    if os.path.basename(path.rstrip("/\\")) != ".regress" \
+            and os.path.isdir(os.path.join(path, ".regress")):
+        return os.path.join(path, ".regress")
+    return path
+
+
 if __name__ == "__main__":
     import sys
-    regress_dir = sys.argv[1] if len(sys.argv) > 1 else ".regress"
+    regress_dir = _resolve_regress_dir(sys.argv[1] if len(sys.argv) > 1 else ".regress")
     cmd = sys.argv[2] if len(sys.argv) > 2 else "summary"
+    if cmd == "signals":
+        # 批238：信号账本——逐门禁开火/基率/零火/退役候选 + 逐提示命中率
+        print(format_signals(regress_dir))
+    elif cmd == "friction":
+        # 批238：每单摩擦——首次放行前拦截次数分布、零拦截首过率、三类占比
+        print(format_friction(regress_dir, days=int(sys.argv[3]) if len(sys.argv) > 3 else None))
+    elif cmd == "gates":
+        # 批238：门禁登记表现打（给了有 history 的目录就并上本项目开火数）
+        print(format_gate_registry(regress_dir))
     if cmd == "summary":
         s = summarize(regress_dir)
         print(json.dumps(s, ensure_ascii=False, indent=2))
@@ -1009,7 +1235,10 @@ if __name__ == "__main__":
     elif cmd == "features":
         r = feature_fire_health(regress_dir)
         if r.get("error"):
-            print(f"特性探测：注册表缺失/损坏——{r['error']}")
+            # 批238：缺失（路径下没有这个文件）与损坏（不是合法 JSON）分开报
+            word = "缺失" if r["error"] == "missing" else "损坏"
+            print(f"特性探测：注册表{word}——{r.get('registry_path')}"
+                  "（注册表住工作区 .regress/feature-registry.json）")
         else:
             for f in r["features"]:
                 d = f"{f['days_since']}天" if f["days_since"] is not None else "?"

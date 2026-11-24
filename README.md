@@ -124,6 +124,12 @@ changes until you `/regress-init`). Once a manifest is active:
   carries production addresses into a repo-tracked layer). Prompt-derived
   `user_constraint` fossils are recorded once per session and text, and
   IPv4 literals in those excerpts are masked.
+- A **signal ledger** makes every gate rule and entry hint readable: the
+  block reasons are registered with class (safety never sleeps / form /
+  hygiene), what they catch, escape hatch and specimen (contract-tested both
+  ways), and the entry hook counts, per day, how often each hint fires and is
+  shown — counts only, never the prompt text. `history.py signals` and
+  `friction` turn that into per-rule fire rates and per-manifest friction.
 
 Note on `RG_*` env switches: hooks registered via `launcher.js` run in a
 **sanitized environment** (v1.69) — `RG_*`/`WECOM_*`/`GIT_*` variables set
@@ -192,7 +198,7 @@ MIT. Third-party: none at runtime (stdlib only).
 
 **实况（由 gen_reference.py 生成，勿手改本区）**
 
-- 命令：16 个 · hook 注册：12 个事件条目 · 测试函数：1187 个
+- 命令：16 个 · hook 注册：12 个事件条目 · 测试函数：1212 个
 
 | 命令 | 说明 |
 |---|---|
