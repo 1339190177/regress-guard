@@ -324,3 +324,47 @@ def test_agent_dispatch_reminder_is_reminder_level(sandbox, tmp_path, monkeypatc
     assert "本轮派发了 1 个子代理" in ctx and "不过任何钩子" in ctx
     rem = reflection_check.check_context(str(root))
     assert "agent_dispatch" in rem.kinds and "agent_dispatch" not in reflection_check.CONTINUE_KINDS
+
+
+# ─── 批236（评审 P1-4）：bypass 窗口台账进轮末提醒 ──────────
+
+def _bypass_history(proj, rows):
+    with open(proj / ".regress" / "history.jsonl", "w", encoding="utf-8") as f:
+        for e in rows:
+            f.write(json.dumps(e, ensure_ascii=False) + "\n")
+
+
+def test_unpaid_bypass_window_reminded(sandbox, tmp_path):
+    """已到期未还账的窗口在轮末被点名，并给出两条还账出路。"""
+    proj, _ = _workspace(tmp_path)
+    _bypass_history(proj, [
+        {"event": "bypass_opened", "timestamp": "2026-11-20T10:00:00", "session_id": "s1",
+         "window": "w-old", "minutes": 10, "until": "2026-11-20T10:10:00", "reason": "热修"},
+        {"event": "bypass_used", "timestamp": "2026-11-20T10:01:00", "session_id": "s1",
+         "window": "w-old"},
+    ])
+    joined = "\n".join(reflection_check.check_context(str(proj)) or [])
+    assert "bypass 窗口已到期未还账" in joined and "w-old" in joined
+    assert "bypass.py repay" in joined
+
+
+def test_open_bypass_window_reminded(sandbox, tmp_path):
+    from datetime import timedelta
+    until = (datetime.now() + timedelta(minutes=8)).isoformat()
+    proj, _ = _workspace(tmp_path)
+    _bypass_history(proj, [
+        {"event": "bypass_opened", "timestamp": datetime.now().isoformat(), "session_id": "s1",
+         "window": "w-live", "minutes": 10, "until": until, "reason": "验收"},
+    ])
+    joined = "\n".join(reflection_check.check_context(str(proj)) or [])
+    assert "bypass 窗口生效中" in joined and "w-live" in joined
+    assert "未还账" not in joined
+
+
+def test_no_bypass_reminder_from_log_alone(sandbox, tmp_path):
+    """bypass.log 有行但没有未还账的窗口：不再提醒（旧行为=有行就提、永不消账）。"""
+    proj, _ = _workspace(tmp_path)
+    (proj / ".regress" / "bypass.log").write_text(
+        "2026-10-01T00:00:00 | bypass commit by t\n", encoding="utf-8")
+    joined = "\n".join(reflection_check.check_context(str(proj)) or [])
+    assert "bypass" not in joined

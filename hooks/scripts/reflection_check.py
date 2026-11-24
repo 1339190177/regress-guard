@@ -469,32 +469,28 @@ def check_context(project_dir):
                 f"判断是否偏离需求，判断后再继续。"
             )
 
-    # 2. 检查是否有 bypass 债务
-    config_path = os.path.join(regress_dir, "config.json")
+    # 2. bypass 窗口（批236，评审 P1-4）：生效中的点名；已到期未还账的点名。
+    #    此前第 3 项是「bypass.log 有行就提醒」——行只增不减，提醒永不消账。
     try:
-        with open(config_path, encoding="utf-8") as f:
-            config = json.load(f)
-        if config.get("bypass_until"):
+        from history import bypass_windows
+        _ledger = bypass_windows(regress_dir)
+    except Exception:
+        _ledger = None
+    if _ledger is not None:
+        _live = [w for w in _ledger["recent"] if w["state"] == "open"]
+        if _live:
             reminders.append(
-                "⚠️ 当前处于 bypass 模式——本轮的改动未经测试验证，"
-                "记得事后补 /regress-verify"
+                f"⚠️ bypass 窗口生效中（{_live[-1]['window']}，到期 "
+                f"{str(_live[-1]['until'])[:16]}）——窗口内的提交未经测试验证，"
+                f"到期后让这些改动过一次门禁即还账。"
             )
-    except (IOError, json.JSONDecodeError):
-        pass
-
-    # 3. 检查 bypass.log 是否有未还的债
-    bypass_log = os.path.join(regress_dir, "bypass.log")
-    if os.path.exists(bypass_log):
-        try:
-            with open(bypass_log, encoding="utf-8") as f:
-                lines = f.readlines()
-            if len(lines) > 0:
-                reminders.append(
-                    f"📝 bypass.log 有 {len(lines)} 条记录，"
-                    f"确认这些绕过的改动是否已补回归测试。"
-                )
-        except (IOError, OSError):
-            pass
+        _unpaid = _ledger["unpaid"]
+        if _unpaid:
+            reminders.append(
+                f"📝 有 {len(_unpaid)} 个 bypass 窗口已到期未还账（如 "
+                f"{', '.join(_unpaid[-3:])}）——让包含那些改动的提交过一次门禁，"
+                f"或 bypass.py repay <窗口号> --note 显式确认；查账 history.py .regress bypass。"
+            )
 
     # 4. 检查"没读代码就改代码"
     # Stop hook 的 stdin 含 response preview，检查本轮是否 Read 过但改了代码

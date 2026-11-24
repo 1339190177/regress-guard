@@ -782,7 +782,8 @@ span 树可视化=观察位不做（OTel 思想借字段不借 SDK）。
 
 - `.regress/config.json` → `"strict": false`：门禁降级为仅警告
 - `"boundary_enforced": false`：关闭边界守卫
-- `/regress-bypass <分钟>`：限时赦免 + 审计（不可赦名单：执行阀=物理不可逆、先读后改=防盲改）
+- `/regress-bypass <分钟> [原因]`：限时赦免窗 + 审计（不可赦名单：执行阀=物理
+  不可逆、先读后改=防盲改）；窗口台账见下
 - `"read_before_edit_ratio": 0`：关闭先读后改门禁（降级留痕）
 - `"execution_valve": false` / `REGRESS_VALVE=off`：关闭执行阀（留痕；环境变量
   只对直跑 CLI 生效，见下）
@@ -816,6 +817,30 @@ config 开关或 `/regress-bypass`。
 ——阀的钩子条目带 `onError:"deny"`，异常外泄等于全机的 Bash 被拦。
 令牌由谁授予（限时、限范围、一次性）是另一个问题：无人值守的定时会话
 依赖令牌，收紧策略前先让这本账跑出数据。
+
+### 赦免窗台账（v2.8.33，批236）
+
+bypass 是正当的逃生口；此前它只是一行手改的 config（`bypass_until`），没有
+开窗记录、原因、还账状态，读侧只有一个净计数，轮末提醒「bypass.log 有行」
+永不消账。现在：
+
+- **脚本开窗**：`/regress-bypass` 走 `lib/bypass.py open`，`bypass_until` 键
+  不变（边界守卫、派发口、门禁照旧读它），旁写 `bypass_window` /
+  `bypass_reason` / `bypass_session`；history 落 `bypass_opened`——窗口号、
+  时长、原因（可空）、会话、当时的活跃清单、开窗前 30 分钟本会话被拦几次
+  （「冷开」在源头算准）。锁内读改写：两个会话同时开窗，后到的看得到先到的。
+- **状态读时重放**（`history.bypass_windows`，live 加归档按时间）：`open`
+  未到期 / `unused` 到期没用过 / `unpaid` 用过且到期、其后没有过门禁的提交
+  也没人确认 / `repaid` 其后同会话有一次门禁放行（via=gate，**代理指标**——
+  那次放行的测试跑在含这些改动的树上，不等于改动被验证过）或显式 `repay`
+  （via=manual）。两种还账分开计，不合并。开窗时会话号未知的窗口退回
+  项目级推导并标注。手改 config 的窗没有记录，其 `bypass_used` 单列。
+- **门禁**：`bypass_used` 带窗口号；到期清理改为锁内重读——此前读在本轮
+  开头、写在锁里，两头之间别的会话刚开的新窗会被覆盖掉。
+- **看哪里**：`bypass.py <项目> status`、`history.py .regress bypass`、
+  `/regress-stats` 第 14 步；已到期未还账的窗口在轮末被点名。
+
+bypass 是项目级的：A 开窗，同项目 B 的提交同样被赦免。台账把窗口归于开窗人。
 
 ### fail-closed 语义（v1.99，批135）拦截器（边界/读门禁/执行阀/提交门禁/launcher）崩溃、载荷形态破坏（非 dict/
 畸形 JSON）一律 **exit 2 拦截**——这是设计不是故障：宿主钩子语义「非 2=放行」，

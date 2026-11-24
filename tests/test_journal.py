@@ -365,3 +365,28 @@ def test_env_precedence_zcode_over_claude(tmp_path):
                    capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=10)
     assert any(e["kind"] == "tool_fail" for e in load_journal(str(proj)))
     assert not (decoy / ".regress" / "journal" / "events.jsonl").exists()
+
+
+# ─── 批236：读侧实参允许直接给 .regress 目录 ────────────────
+
+def test_read_verbs_accept_regress_dir(tmp_path):
+    """读侧动词的实参以 .regress 结尾也读得到同一份地层——此前静默读成空
+    （拼成 .regress/.regress/journal/…），而写侧因上溯找根照常落对位置：
+    「写得进、读不出」且没有任何报错（批235 装机回放时踩到）。"""
+    proj = _adoption_proj(tmp_path, [
+        {"kind": "advisor_adoption", "adoption": "adopted"},
+        {"kind": "valve_token_used", "labels": ["x"], "habitual": False},
+    ])
+    cli = os.path.join(LIB, "lib", "journal.py")
+
+    def _run(target, verb):
+        r = subprocess.run([sys.executable, cli, target, verb],
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=10)
+        assert r.returncode == 0, r.stderr
+        return json.loads(r.stdout)
+
+    for verb, key in (("adoption", "total"), ("valve", "total"), ("stats", "events")):
+        by_root = _run(proj, verb)
+        by_regress = _run(os.path.join(proj, ".regress"), verb)
+        assert by_root == by_regress and by_root[key] > 0, verb

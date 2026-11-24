@@ -480,6 +480,49 @@ def _mark_expected(regress_dir, kind):
         pass
 
 
+def _expire_bypass(config_file, expired_until):
+    """bypass 到期清理（批236，评审 P1-4 改写）：锁内重读，只摘到期窗口的键。
+
+    此前读在本轮开头、写在锁里——两头之间别的会话刚开的新窗会被这份开头读的
+    旧配置覆盖（窗口凭空消失；加锁只罩住了写，没罩住读改写）。现在锁内重读：
+    盘上已不是这个到期值就不动。bypass.py open 写的三个旁键一并摘掉。"""
+    def _pop_expired(cfg):
+        if str(cfg.get("bypass_until") or "") != str(expired_until):
+            return False  # 配置已被别人改过（多半是刚开了新窗）：不动
+        for key in ("bypass_until", "bypass_window", "bypass_reason", "bypass_session"):
+            cfg.pop(key, None)
+        return True
+
+    def _rewrite():
+        try:
+            with open(config_file, encoding="utf-8") as f:
+                cfg = json.load(f)
+        except (OSError, ValueError):
+            return
+        if not isinstance(cfg, dict) or not _pop_expired(cfg):
+            return
+        tmp = config_file + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=2, ensure_ascii=False)
+        os.replace(tmp, config_file)  # 原子：写一半崩溃不留半截 JSON
+
+    try:
+        from filelock import file_lock
+    except ImportError:
+        # v1.95.1（124）：filelock 缺席（干净环境）降级为无锁原子写——
+        # os.replace 本身原子；失去的只是并发互斥
+        try:
+            _rewrite()
+        except OSError:
+            pass
+        return
+    try:
+        with file_lock(config_file):
+            _rewrite()
+    except OSError:
+        pass  # 清除失败不阻断（下次会再试清除）
+
+
 def _git_head_sha():
     """获取当前 HEAD sha（证据链的产出锚点：本次 commit 基于哪个提交）。"""
     try:
@@ -843,35 +886,20 @@ def main():
                     f.write(f"{datetime.now().isoformat()} | bypass commit by {user}\n")
             except OSError:
                 pass  # 日志写失败不影响放行（bypass 日志是审计辅助，非关键路径）
-            record(regress_dir, "bypass_used", "", expires=bypass_until, user=user)
+            # 批236（评审 P1-4）：带上窗口号——bypass.py open 开的窗有身份，台账
+            # 重放时靠它把每次放行归到窗口下；手改 config 的窗没有，事件照旧
+            window = str(config.get("bypass_window") or "")
+            record(regress_dir, "bypass_used", "", expires=bypass_until, user=user,
+                   **({"window": window} if window else {}))
             _mark_expected(regress_dir, "bypass")
-            emit_warn(f"bypass 模式生效（到期: {bypass_until}），已记审计日志。事后请补回归。")
+            emit_warn(f"bypass 模式生效（到期: {bypass_until}），已记审计日志。"
+                      "还账=让这些改动过一次门禁（到期后的下一次提交会照常过）；"
+                      "未还账的窗口见 bypass.py status。")
         else:
-            # 过期 → 清除 bypass_until（P2#16：filelock+原子写——无锁读改写会
-            # 丢并发会话刚写入的新 bypass，写一半崩溃留下半截 JSON=每次提交
-            # 都命中"配置损坏 fail-safe 阻断"的 DoS）
+            # 过期 → 清除 bypass_until 与窗口旁键（批236 改写为 _expire_bypass：
+            # 锁内重读，别的会话刚开的新窗不会被这份开头读的旧配置覆盖）
             config.pop("bypass_until", None)
-            try:
-                from filelock import file_lock
-                tmp = config_file + ".tmp"
-                with file_lock(config_file):
-                    with open(tmp, "w", encoding="utf-8") as f:
-                        json.dump(config, f, indent=2, ensure_ascii=False)
-                    os.replace(tmp, config_file)
-            except ImportError:
-                # v1.95.1（124）：filelock 缺席（干净环境）降级为无锁原子写——
-                # os.replace 本身原子；失去的只是并发互斥。此前 ImportError 不在
-                # OSError 兜底内，门禁以崩溃形态红（外部评审"干净环境红 48"的
-                # 组成部分）。依赖清单见 requirements-dev.txt。
-                try:
-                    tmp = config_file + ".tmp"
-                    with open(tmp, "w", encoding="utf-8") as f:
-                        json.dump(config, f, indent=2, ensure_ascii=False)
-                    os.replace(tmp, config_file)
-                except OSError:
-                    pass
-            except OSError:
-                pass  # 清除失败不阻断（下次会再试清除）
+            _expire_bypass(config_file, bypass_until)
 
     # ─── 4. 查找活跃清单 ──────────────────────────────
     # fail-safe：如果 manifest 文件存在但解析失败 → 阻断（而非放行）

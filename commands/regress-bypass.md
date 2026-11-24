@@ -1,12 +1,14 @@
 ---
-description: 紧急绕过回归卡点（限时 + 审计日志），用于 hotfix 等紧急场景
-argument-hint: <minutes>
-allowed-tools: Read, Write, Edit, Bash
+description: 紧急绕过回归卡点（限时窗口 + 开窗记录 + 还账台账），用于 hotfix 等紧急场景
+argument-hint: <minutes> [原因]
+allowed-tools: Bash, Read
 ---
 
 # /regress-bypass — 紧急绕过
 
-**仅用于紧急 hotfix 场景。** 限时开启 bypass 模式，期间 commit 不被 hook 阻断，但所有绕过行为记入审计日志。
+**仅用于紧急 hotfix 场景。** 开一个限时赦免窗：期间 commit 不被 hook 阻断，
+边界守卫同时赦免。窗口有身份、有来历、有下文——为什么开、开了多久、后来
+还了没有，都查得到。
 
 ## 使用场景
 
@@ -16,49 +18,65 @@ allowed-tools: Read, Write, Edit, Bash
 
 ## 使用方式
 
-参数 `$1` 是绕过时长（分钟），默认 10 分钟：
+参数 `$1` 是绕过时长（分钟，1–120，默认 10）；其后的文字是原因：
 
 ```
-/regress-bypass 10    # 绕过 10 分钟
-/regress-bypass 30    # 绕过 30 分钟
+/regress-bypass 10 生产热修：支付回调超时
+/regress-bypass 30
 ```
 
 ## 执行
 
-在 `.regress/config.json` 中写入 `bypass_until` 字段：
+用脚本开窗，**不要手改 config.json**——手改的窗没有记录，还账台账里查不到：
 
 ```bash
-# 计算到期时间
-EXPIRES=$(python3 -c "
-from datetime import datetime, timedelta
-mins = ${1:-10}
-print((datetime.now() + timedelta(minutes=mins)).isoformat())
-")
+python3 "<插件路径>/hooks/scripts/lib/bypass.py" . open ${1:-10} --reason "${*:2}"
 ```
 
-更新 `.regress/config.json`：
-```json
-{ "strict": true, "bypass_until": "<EXPIRES>" }
+已有窗口在生效时脚本会拒绝并报出那扇窗（要延长：先 `close` 再 `open`）。
+
+## 开窗时记下什么
+
+- 窗口号、时长、到期时刻
+- 原因（不写就如实记为空——空着比编一个强，比例本身是个读数）
+- 开窗的会话与它当时的活跃清单
+- 开窗前 30 分钟本会话被门禁拦了几次（一次没拦就开窗 =「冷开」）
+
+## 还账
+
+窗口内的提交没有过门禁。还账有两条路：
+
+1. **让改动过一次门禁**：窗口到期后的下一次提交照常过门禁，台账自动记为
+   「门禁代理」还账——那一次放行的测试跑在含这些改动的树上。这只是代理
+   指标，不等于改动被验证过。
+2. **显式确认**：`bypass.py . repay <窗口号> --note "PR 门禁跑过 / 人工复核"`。
+
+查账与关窗：
+
+```bash
+python3 "<插件路径>/hooks/scripts/lib/bypass.py" . status
+python3 "<插件路径>/hooks/scripts/lib/bypass.py" . close
 ```
+
+已到期未还账的窗口会在轮末被点名；`/regress-stats` 有窗口台账一行。
 
 ## 审计
 
-每次 bypass 期间的 commit，hook 会写入 `.regress/bypass.log`：
-```
-2026-08-11T16:30:00+08:00 | bypass commit by user | <commit message>
-```
+窗口内每次放行：`.regress/bypass.log` 追加一行 `<时间> | bypass commit by <用户>`；
+history 落 `bypass_used`（带窗口号）。
 
 ## 到期自动恢复
 
-bypass 到期后，hook 自动清除 `bypass_until`，恢复严格模式。无需手动关闭。
+bypass 到期后，下一次提交尝试时 hook 自动清除 `bypass_until` 与窗口旁键，
+恢复严格模式。无需手动关闭（想提前关用 `close`）。
 
 ## 安全提示
 
 ```
-⚠️  bypass 已开启（<EXPIRES> 到期）
+⚠️  bypass 窗口已开（<窗口号>，<到期时刻> 到期）
 
 此期间的 commit 不会做回归校验，但会记入审计日志。
 到期后自动恢复严格模式。
 
-请确保事后补跑 /regress-verify 验证这些改动。
+还账：让这些改动过一次门禁，或 bypass.py repay <窗口号> --note 显式确认。
 ```

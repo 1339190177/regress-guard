@@ -113,6 +113,11 @@ changes until you `/regress-init`). Once a manifest is active:
   (`valve_token_used`: which irreversible classes it unlocked, or that the
   token was not needed at all) and acknowledged to the model on the spot.
   The token only counts at command-word position, outside quotes.
+- Emergency bypass windows (`/regress-bypass`) are opened through a script
+  so each one has an id, a reason, the opening session and whether it had
+  just been blocked; repayment state is replayed from history (a later
+  gated pass by the same session is a **proxy**, reported separately from
+  an explicit confirmation), and unpaid windows are named at end of turn.
 
 Note on `RG_*` env switches: hooks registered via `launcher.js` run in a
 **sanitized environment** (v1.69) — `RG_*`/`WECOM_*`/`GIT_*` variables set
@@ -181,11 +186,11 @@ MIT. Third-party: none at runtime (stdlib only).
 
 **实况（由 gen_reference.py 生成，勿手改本区）**
 
-- 命令：16 个 · hook 注册：12 个事件条目 · 测试函数：1155 个
+- 命令：16 个 · hook 注册：12 个事件条目 · 测试函数：1181 个
 
 | 命令 | 说明 |
 |---|---|
-| `/regress-bypass` | 紧急绕过回归卡点（限时 + 审计日志），用于 hotfix 等紧急场景 |
+| `/regress-bypass` | 紧急绕过回归卡点（限时窗口 + 开窗记录 + 还账台账），用于 hotfix 等紧急场景 |
 | `/regress-characterize` | 特征测试生成：改无测试老代码前先钉住现状行为（golden master——探针真跑取真值，不猜输出） |
 | `/regress-evolve` | 遇到难点时查社区经验→适配项目→沉淀为知识库（不再重复查） |
 | `/regress-finish` | 收尾流水线：track 回写 → verify 全证据 → 代谢沉淀 → 状态推进 → 汇总报告（一条命令走完收尾，人只出现在决策点） |

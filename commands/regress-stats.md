@@ -64,6 +64,10 @@ python3 "<插件路径>/hooks/scripts/lib/history.py" .regress heatmap
 # 13. 令牌账本（批235）：执行阀令牌用了几次、解锁了什么、多少次本不必带
 #     ——「禁止习惯性携带」有没有人遵守看这一行
 python3 "<插件路径>/hooks/scripts/lib/journal.py" . valve
+
+# 14. bypass 窗口台账（批236）：开了几个窗、几个冷开、几个写了原因、几个
+#     到期未还账——代理还账（其后同会话有一次过门禁的提交）与显式确认分开报
+python3 "<插件路径>/hooks/scripts/lib/history.py" .regress bypass
 ```
 
 ## 输出格式
@@ -78,6 +82,7 @@ python3 "<插件路径>/hooks/scripts/lib/journal.py" . valve
   僵尸：<无 | ⏰ 清单×n>
   盖章：门禁盖章 <h>/<done>（<pct>%）｜放行真跑测试 <r>/<n>（<pct>%）｜自称 <self>｜未跑 <unverified>
   令牌：<total> 次（必要 <needed> / 习惯性携带 <habitual>）
+  bypass：<windows> 个窗（冷开 <cold>%｜写了原因 <why>%｜到期未还账 <unpaid>）
 ```
 
 ## 解读要点

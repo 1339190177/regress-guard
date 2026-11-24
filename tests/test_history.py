@@ -788,3 +788,35 @@ def test_stamp_rate_empty_project(regress_dir):
     s = stamp_rate(regress_dir)
     assert s["done"] == 0 and s["passed"] == 0
     assert s["manifest_rate"] is None and s["event_rate"] is None
+
+
+# ─── 批236（评审 P1-4）：bypass 窗口台账 ───────────────────
+
+def test_bypass_cli_separates_proxy_and_manual(tmp_path):
+    """代理还账（其后同会话有一次过门禁的提交）与显式确认分开报，不合并成一个数；
+    冷开比例与有原因比例各是一个读数；手改 config 的 bypass 提交单列。"""
+    import subprocess
+    h = _load_history_module("hist236")
+    rg = _write_events(tmp_path, [
+        {"event": "bypass_opened", "timestamp": "2026-11-20T10:00:00", "session_id": "s1",
+         "window": "w1", "minutes": 10, "until": "2026-11-20T10:10:00",
+         "reason": "热修", "prior_blocks_30m": 0},
+        {"event": "bypass_used", "timestamp": "2026-11-20T10:01:00", "session_id": "s1",
+         "window": "w1"},
+        {"event": "commit_passed", "timestamp": "2026-11-20T10:30:00", "session_id": "s1"},
+        {"event": "bypass_opened", "timestamp": "2026-11-20T11:00:00", "session_id": "s1",
+         "window": "w2", "minutes": 10, "until": "2026-11-20T11:10:00",
+         "reason": "", "prior_blocks_30m": 3},
+        {"event": "bypass_used", "timestamp": "2026-11-20T11:01:00", "session_id": "s1",
+         "window": "w2"},
+        {"event": "bypass_repaid", "timestamp": "2026-11-20T12:00:00",
+         "window": "w2", "via": "manual"},
+        {"event": "bypass_used", "timestamp": "2026-11-20T13:00:00", "session_id": "s2"},
+    ])
+    out = subprocess.run(
+        [sys.executable, os.path.abspath(h.__file__), rg, "bypass"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+    assert out.returncode == 0, out.stderr
+    assert "2 个" in out.stdout and "门禁代理 1 / 显式确认 1" in out.stdout
+    assert "冷开 50%" in out.stdout and "写了原因 50%" in out.stdout
+    assert "没有窗口记录" in out.stdout and "热修" in out.stdout

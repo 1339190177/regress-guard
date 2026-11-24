@@ -2049,3 +2049,50 @@ def test_no_test_runner_message_points_to_cmd_config_not_self_done(project):
     events = read_history(project)
     assert any(e["event"] == "commit_blocked" and e.get("reason") == "no_test_runner"
                for e in events), "话术改了，拦截原因与留痕语义不变"
+
+
+# ─── 批236（评审 P1-4）：bypass 窗口号与到期清理 ───────────
+
+def test_bypass_used_carries_window_id(project):
+    """bypass.py open 开的窗有身份——门禁放行落的事件带窗口号（台账重放靠它
+    把每次放行归到窗口下）；放行警示写明还账方式。"""
+    (project / ".regress" / "config.json").write_text(json.dumps({
+        "strict": True, "bypass_until": "2099-01-01T00:00:00",
+        "bypass_window": "b20261120090000-ab12", "bypass_reason": "热修"}),
+        encoding="utf-8")
+    (project / ".regress" / "manifests" / "R1.md").unlink()
+    _stage(project, "src/app.js", "x = 2\n")
+    code, err, _ = run_guard("git commit -m 改动", project)
+    assert code == 0, err
+    (used,) = [e for e in read_history(project) if e.get("event") == "bypass_used"]
+    assert used["window"] == "b20261120090000-ab12"
+    assert "还账" in err
+
+
+def test_expired_bypass_cleanup_removes_side_keys(project):
+    """到期清理把 bypass_until 与三个旁键一并摘掉（旁键留着=下一扇窗的身份错位）。"""
+    (project / ".regress" / "config.json").write_text(json.dumps({
+        "strict": True, "bypass_until": "2020-01-01T00:00:00",
+        "bypass_window": "b-old", "bypass_reason": "旧窗", "bypass_session": "s1"}),
+        encoding="utf-8")
+    run_guard("git commit -m 改动（R1）；1/1", project)  # 会被别的理由拦下，清理照常发生
+    cfg = json.loads((project / ".regress" / "config.json").read_text(encoding="utf-8"))
+    assert cfg == {"strict": True}
+
+
+def test_expire_bypass_keeps_newer_window(tmp_path):
+    """锁内重读：门禁本轮开头读到的是到期值，但盘上已被别的会话开了新窗——不动它。
+    此前读在开头、写在锁里：新窗被这份旧配置覆盖，窗口凭空消失。"""
+    sys.path.insert(0, os.path.abspath(os.path.join(
+        os.path.dirname(__file__), "..", "hooks", "scripts")))
+    from pre_commit_guard import _expire_bypass
+    cfg_file = tmp_path / "config.json"
+    newer = {"strict": True, "bypass_until": "2099-01-01T00:00:00",
+             "bypass_window": "b-new", "bypass_reason": "新窗", "bypass_session": "s2"}
+    cfg_file.write_text(json.dumps(newer), encoding="utf-8")
+    _expire_bypass(str(cfg_file), "2020-01-01T00:00:00")
+    assert json.loads(cfg_file.read_text(encoding="utf-8")) == newer
+    cfg_file.write_text(json.dumps(
+        {**newer, "bypass_until": "2020-01-01T00:00:00"}), encoding="utf-8")
+    _expire_bypass(str(cfg_file), "2020-01-01T00:00:00")
+    assert json.loads(cfg_file.read_text(encoding="utf-8")) == {"strict": True}

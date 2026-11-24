@@ -41,6 +41,12 @@ def _find_project_dir(start_dir=None):
 
 
 def journal_path(project_dir):
+    # 批236：实参允许直接给 .regress 目录——此前读侧动词传 .regress 会静默读成空
+    # （拼成 .regress/.regress/journal/…），写侧却因上溯找根而照常落对位置，
+    # 「写得进、读不出」没有任何报错（批235 装机回放时踩到）。
+    norm = os.path.normpath(project_dir) if project_dir else ""
+    if norm and os.path.basename(norm) == ".regress":
+        project_dir = os.path.dirname(norm)
     return os.path.join(project_dir, ".regress", "journal", "events.jsonl")
 
 

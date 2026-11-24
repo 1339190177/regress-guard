@@ -685,6 +685,150 @@ def stamp_rate(regress_dir):
     }
 
 
+def _parse_ts(value):
+    try:
+        return datetime.fromisoformat(str(value))
+    except (ValueError, TypeError):
+        return None
+
+
+def bypass_windows(regress_dir, now=None, recent=5):
+    """bypass 窗口台账（批236，评审 P1-4）——history 重放（live+归档），不另存状态。
+
+    窗口由 bypass.py open 落的 bypass_opened 定义；门禁在窗口内的每次放行落
+    bypass_used（带窗口号）。状态读时推导：
+      open    未到期
+      unused  到期，窗口内一次都没用
+      unpaid  用过、到期，其后没有过门禁的提交，也没人显式确认
+      repaid  其后同会话有过一次门禁放行（via=gate——代理指标：那次放行的
+              测试跑在含这些改动的树上，不等于改动被验证过），或 bypass.py
+              repay 显式确认（via=manual）
+    开窗时会话号未知的窗口，还账退回项目级推导（本项目其后任何会话的放行）
+    并标 attribution=project。手改 config 开的窗没有 bypass_opened——其
+    bypass_used 没有窗口号，单列为 legacy_used，不进台账。
+
+    recent：返回的 recent 列表保留最近几个窗口（None=全部，repay 校验用）。"""
+    now = now or datetime.now()
+    windows, order, legacy_used = {}, [], 0
+    manual = {}   # 显式确认：窗口号 → (最早一条的时间, via)；第二遍套用，不依赖事件先后
+
+    def _mark_repaid(wid, via, at, attribution):
+        w = windows.get(wid)
+        if w and (not w["repaid_via"] or str(at) < str(w["repaid_at"])):
+            w["repaid_via"], w["repaid_at"], w["attribution"] = via, at, attribution
+
+    events = sorted(_load_history_with_archive(regress_dir),
+                    key=lambda e: str(e.get("timestamp") or ""))
+    for e in events:
+        ev = e.get("event")
+        ts = str(e.get("timestamp") or "")
+        if ev == "bypass_opened":
+            wid = str(e.get("window") or "")
+            if not wid or wid in windows:
+                continue
+            windows[wid] = {
+                "window": wid, "opened_at": e.get("timestamp"),
+                "until": e.get("until"), "minutes": e.get("minutes"),
+                "reason": str(e.get("reason") or ""),
+                "session": str(e.get("session_id") or ""),
+                "manifest_id": str(e.get("manifest_id") or ""),
+                "prior_blocks_30m": e.get("prior_blocks_30m"),
+                "uses": 0, "last_used": "", "repaid_via": "", "repaid_at": "",
+                "attribution": "session" if e.get("session_id") else "project",
+            }
+            order.append(wid)
+        elif ev == "bypass_used":
+            wid = str(e.get("window") or "")
+            if wid in windows:
+                windows[wid]["uses"] += 1
+                if ts > windows[wid]["last_used"]:
+                    windows[wid]["last_used"] = ts
+            else:
+                legacy_used += 1
+        elif ev == "bypass_closed":
+            # 提前关窗：有效截止提前到关窗时刻（仅当早于原定到期）
+            w = windows.get(str(e.get("window") or ""))
+            if w and ts and ts < str(w["until"] or ""):
+                w["until"] = e.get("timestamp")
+        elif ev == "bypass_repaid":
+            wid = str(e.get("window") or "")
+            if not manual.get(wid) or ts < manual[wid][0]:
+                manual[wid] = (ts, str(e.get("via") or "manual"))
+        elif ev == "commit_passed":
+            for wid in order:
+                w = windows[wid]
+                if w["repaid_via"] or not w["uses"]:
+                    continue
+                if w["attribution"] == "project" or e.get("session_id") == w["session"]:
+                    _mark_repaid(wid, "gate", ts, w["attribution"])
+
+    # 第二遍：显式确认不依赖它与开窗事件的先后（时钟回拨 / 补记时它可能更早）
+    for wid, (ts, via) in manual.items():
+        _mark_repaid(wid, via, ts, "manual")
+
+    counts = {"open": 0, "unused": 0, "unpaid": 0, "repaid": 0}
+    repaid_by = {"gate": 0, "manual": 0}
+    unpaid, rows = [], []
+    for wid in order:
+        w = windows[wid]
+        until = _parse_ts(w["until"])
+        if w["repaid_via"]:
+            w["state"] = "repaid"
+            repaid_by[w["repaid_via"]] += 1
+        elif until and now < until:
+            w["state"] = "open"
+        elif not w["uses"]:
+            w["state"] = "unused"
+        else:
+            w["state"] = "unpaid"
+            unpaid.append(wid)
+        counts[w["state"]] += 1
+        rows.append(w)
+    known_cold = [w for w in rows if w["prior_blocks_30m"] is not None]
+    return {
+        "windows": len(order),
+        **counts,
+        "repaid_by": repaid_by,
+        "unpaid": unpaid,
+        "legacy_used": legacy_used,
+        "cold_open_rate": (round(sum(1 for w in known_cold if w["prior_blocks_30m"] == 0)
+                                 / len(known_cold), 2) if known_cold else None),
+        "reason_rate": (round(sum(1 for w in rows if w["reason"]) / len(rows), 2)
+                        if rows else None),
+        "recent": rows[-recent:] if recent else rows,
+    }
+
+
+def format_bypass_summary(s):
+    """bypass_windows 的汇总 → 人读的几行（history CLI 与 bypass.py status 共用）。"""
+    if not s["windows"]:
+        line = "bypass 窗口：0 个"
+        if s["legacy_used"]:
+            line += (f"｜另有 {s['legacy_used']} 次 bypass 提交没有窗口记录"
+                     f"（手改 config 开的窗——走 /regress-bypass 脚本开窗才有记录）")
+        else:
+            line += "｜bypass 提交 0 次"
+        return line
+    cold = (f"{s['cold_open_rate']:.0%}" if s["cold_open_rate"] is not None
+            else "缺（无记录）")
+    why = (f"{s['reason_rate']:.0%}" if s["reason_rate"] is not None
+           else "缺（无记录）")
+    lines = [f"bypass 窗口：{s['windows']} 个（生效 {s['open']}｜开了没用 "
+             f"{s['unused']}｜已到期未还账 {len(s['unpaid'])}｜已还账 {s['repaid']}"
+             f"［门禁代理 {s['repaid_by']['gate']} / 显式确认 "
+             f"{s['repaid_by']['manual']}］）｜冷开 {cold}｜写了原因 {why}"]
+    if s["legacy_used"]:
+        lines.append(f"  另有 {s['legacy_used']} 次 bypass 提交没有窗口记录"
+                     f"（手改 config 开的窗）")
+    for w in s["recent"]:
+        mark = {"unpaid": "⚠️ ", "open": "🔓 ", "unused": "· ", "repaid": "✅ "}[w["state"]]
+        via = f"（{w['repaid_via']}）" if w["repaid_via"] else ""
+        lines.append(f"  {mark}{w['window']} {str(w['opened_at'])[:16]} "
+                     f"{w['minutes']} 分钟｜用 {w['uses']} 次{via}｜"
+                     f"原因：{w['reason'][:40] or '（未填）'}")
+    return "\n".join(lines)
+
+
 def outofband_summary(regress_dir):
     """批145：带外提交 vs 门禁提交聚合（材料包 B 可见性）。
 
@@ -889,6 +1033,10 @@ if __name__ == "__main__":
                       + (f"（{unv}）" if unv else ""))
             else:
                 print("放行事件：0 次")
+    elif cmd == "bypass":
+        # 批236（评审 P1-4）：bypass 窗口台账——原因、开窗前是否被拦过、还账状态。
+        # 代理还账（其后同会话有一次过门禁的提交）与显式确认分开报，不合并。
+        print(format_bypass_summary(bypass_windows(regress_dir)))
     elif cmd == "outofband":
         # 批145（材料包 B 可见性）：带外提交聚合——init 装的 post-commit
         # observer 记 commit_observed（按 source 分桶），门禁记 passed/blocked/
