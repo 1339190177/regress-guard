@@ -15,6 +15,7 @@
 """
 import os
 import json
+import re
 from datetime import datetime
 
 # v2.0.0（批162）产物 schema 契约：写侧立桩，读侧宽容（旧行=无版本照读——
@@ -713,6 +714,183 @@ def format_loop_health(regress_dir):
     return line
 
 
+# ─── v2.8.39（批242）字段衰变报告与准入回执的消费闭环 ────────────────
+COLD_RATE = 0.10        # 填写率低于这个数的字段标冷（只是标注，不触发任何动作）
+_PLACEHOLDER_ONLY = {"无", "不适用", "无结构性影响", "否", "没有", "不做"}
+
+
+def _is_filled(value):
+    """键在而且值不是空的——空串、空列表、空字典、引号空串都不算填。"""
+    if value is None:
+        return False
+    if isinstance(value, (list, dict, tuple, set)):
+        return len(value) > 0
+    return str(value).strip() not in ("", "''", '""', "{}", "[]")
+
+
+def field_usage(regress_dir):
+    """字段衰变报告：清单的每个 frontmatter 字段与正文小节，填了多少。
+
+    标本（2026-11-24 自仓实测）：assumptions 97.5% 为空、ambiguities_resolved 98%
+    为空、ADR 与影响面 0 份——冷字段的通病是靠善意填写、没人读。报告只出读数：
+    从模板里删字段是不可逆的方向性决定，等报告在多个项目上跑过再裁。
+    - frontmatter：present=带这个键的清单数，filled=键在且值非空
+    - 小节：present=有这个二级标题的清单数，filled=去掉模板占位后还有正文的
+    解析不了的清单跳过（清单是 AI 写的自由产物，坏一份不拖累其余）。"""
+    import glob
+    try:
+        from manifest_parser import parse_frontmatter
+    except ImportError:
+        return None
+    keys, sections = {}, {}
+    n = 0
+    for path in sorted(glob.glob(os.path.join(regress_dir, "manifests", "*.md"))):
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        except OSError:
+            continue
+        m = re.match(r"^---\n(.*?)\n---", text, re.S)
+        if not m:
+            continue
+        n += 1
+        try:
+            fm = parse_frontmatter(path) or {}
+        except Exception:
+            fm = {}
+        if isinstance(fm, dict):
+            for k, v in fm.items():
+                row = keys.setdefault(k, {"present": 0, "filled": 0})
+                row["present"] += 1
+                if _is_filled(v):
+                    row["filled"] += 1
+        parts = re.split(r"^## (.+?)\s*$", text[m.end():], flags=re.M)
+        for i in range(1, len(parts) - 1, 2):
+            title = re.sub(r"[（(].*$", "", parts[i]).strip()
+            if not title:
+                continue
+            row = sections.setdefault(title, {"present": 0, "filled": 0})
+            row["present"] += 1
+            content = re.sub(r"\{\{.*?\}\}", "", parts[i + 1], flags=re.S)   # 模板占位
+            content = re.sub(r"[>\s|*\-#`：:，,。.、（）/]", "", content)
+            # 多于 6 个实义字符才算写了正文——一句话的真答案（「回滚：git revert
+            # 即回滚」）要算，只有标题或一个「无」字的不算
+            if len(content) > 6 and content not in _PLACEHOLDER_ONLY:
+                row["filled"] += 1
+    return {"manifests": n, "frontmatter": keys, "sections": sections}
+
+
+def format_field_usage(regress_dir):
+    fu = field_usage(regress_dir)
+    if not fu or not fu["manifests"]:
+        return "字段衰变报告：缺（没有可读的清单）"
+    lines = [f"字段衰变报告：{fu['manifests']} 份清单（填写率低于 {COLD_RATE:.0%} 标冷）"]
+
+    def _rows(table):
+        n = fu["manifests"]
+        for k, row in sorted(table.items(),
+                             key=lambda kv: (kv[1]["filled"] / n, -kv[1]["present"], kv[0])):
+            cover = row["filled"] / n           # 覆盖率=填了的 ÷ 全部清单
+            if cover < COLD_RATE:
+                mark = "❄️ "
+            elif row["filled"] < row["present"] * (1 - COLD_RATE):
+                mark = "   "
+            else:
+                mark = "   "
+            yield (f"  {mark}{k}：填了 {row['filled']}/{n}（覆盖 {cover:.0%}；"
+                   f"出现的 {row['present']} 份里 {row['filled']} 份有内容）")
+
+    lines.append("frontmatter 字段（按覆盖率排序——键都很少出现的字段，"
+                 "「出现的那几份都填了」不等于不冷）：")
+    lines += list(_rows(fu["frontmatter"]))
+    # 正文小节只列模板里定义过的：清单是 AI 写的自由产物，逐条列自由小节是噪声
+    template = _template_sections()
+    named = {t: fu["sections"][t] for t in template if t in fu["sections"]}
+    free = {t: row for t, row in fu["sections"].items() if t not in named}
+    lines.append("正文小节（模板里定义过的）：")
+    lines += list(_rows(named)) or ["  （无）"]
+    if free:
+        lines.append(f"  另有 {len(free)} 种模板之外的自由小节，合计 "
+                     f"{sum(r['present'] for r in free.values())} 份次——未逐条列")
+    echo = entry_echo(regress_dir)
+    if echo["reports"]:
+        lines.append("准入回执的消费闭环：")
+        lines.append("  " + format_entry_echo(echo))
+    return "\n".join(lines)
+
+
+def _template_sections():
+    """清单模板里定义过的二级标题（去掉括号说明），按模板顺序。读不到返回空。"""
+    here = os.path.dirname(os.path.abspath(__file__))
+    for cand in (os.path.join(here, "..", "..", "..", "templates", "regress-manifest.md"),   # 源码布局
+                 os.path.join(here, "..", "templates", "regress-manifest.md")):              # 部署布局
+        try:
+            with open(os.path.normpath(cand), encoding="utf-8") as f:
+                text = f.read()
+            break
+        except OSError:
+            continue
+    else:
+        return []
+    out = []
+    for title in re.findall(r"^## (.+?)\s*$", text, flags=re.M):
+        t = re.sub(r"[（(].*$", "", title).strip()
+        if t and t not in out:
+            out.append(t)
+    return out
+
+
+def entry_echo(regress_dir):
+    """准入回执的消费闭环读数（批242）：回执点名的缺件，后来有没有被补上。
+
+    只报不拦的东西最大的风险是没人读。读数回答一个问题：回执点名之后，同一份
+    清单还有没有被门禁以同类原因拦下——有，说明回执当时没被消费。
+    回执 fossil 由 plan_approve 落（kind=entry_report，带 missing 清单）。"""
+    from collections import Counter
+    reports = []
+    jp = os.path.join(regress_dir, "journal", "events.jsonl")
+    try:
+        with open(jp, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(e, dict) and e.get("kind") == "entry_report":
+                    reports.append(e)
+    except OSError:
+        pass
+    # 回执里的一类缺件对应门禁的哪些拦截原因
+    reason_of = {"acceptance": ("acceptance_missing", "acceptance_open"),
+                 "scan_missing": ("scan_missing",), "boundary_empty": ()}
+    blocked = []
+    for e in _sorted_events(regress_dir):
+        if e.get("event") == "commit_blocked" and e.get("reason") and e.get("manifest_id"):
+            blocked.append((str(e.get("manifest_id")), str(e.get("timestamp") or ""),
+                            str(e["reason"])))
+    named, still, unrecorded, decisions, hits = Counter(), 0, 0, 0, 0
+    for r in reports:
+        unrecorded += 1 if r.get("unrecorded") else 0
+        decisions += int(r.get("decisions") or 0)
+        hits += int(r.get("rule_hits") or 0)
+        for kind in r.get("missing") or []:
+            named[kind] += 1
+            if any(mid == r.get("manifest_id") and str(r.get("ts") or "") <= ts
+                   and reason in reason_of.get(kind, ())
+                   for mid, ts, reason in blocked):
+                still += 1
+    return {"reports": len(reports), "named": dict(named), "still_blocked": still,
+            "unrecorded": unrecorded, "decisions": decisions, "rule_hits": hits}
+
+
+def format_entry_echo(echo):
+    named = "、".join(f"{k} {v}" for k, v in sorted(echo["named"].items())) or "无"
+    tail = ("——点名之后仍被门禁以同类原因拦下，回执当时没被消费" if echo["still_blocked"]
+            else "——点名之后没有被同类原因拦过")
+    return (f"{echo['reports']} 次｜自决项未记录 {echo['unrecorded']} 次｜点名缺件 {named}"
+            f"｜点名后仍被拦 {echo['still_blocked']} 次{tail}｜规律命中合计 {echo['rule_hits']} 次")
+
+
 def format_signals(regress_dir, days=30):
     from gate_registry import HINTS
     g = gate_signals(regress_dir)
@@ -1246,6 +1424,9 @@ if __name__ == "__main__":
     elif cmd == "loophealth":
         # 批240：回路闭合——门禁在这个项目最近是不是真的在验东西
         print(format_loop_health(regress_dir))
+    elif cmd == "fields":
+        # 批242：字段衰变报告——清单的每个字段与小节填了多少，冷的标冷
+        print(format_field_usage(regress_dir))
     if cmd == "summary":
         s = summarize(regress_dir)
         print(json.dumps(s, ensure_ascii=False, indent=2))

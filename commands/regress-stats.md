@@ -94,6 +94,11 @@ python3 "<插件路径>/hooks/scripts/lib/pending.py" expire
 #     读数里「另有 N 条是 held-out 场景泄漏的测试垃圾」：那些不是人欠的账（批241 堵住了
 #     泄漏）。要清掉显式跑下面这条——台账只增，批量改写历史记录应当是人点头的动作
 python3 "<插件路径>/hooks/scripts/lib/pending.py" purge
+
+# 19. 字段衰变报告（批242）：清单的每个字段与模板小节填了多少，覆盖率低于一成标冷；
+#     回执点名缺件之后同一清单仍被门禁以同类原因拦下的次数也在这一行（回执有没有被消费）。
+#     只出读数——从模板里删字段是不可逆的决定，等报告在多个项目上跑过再裁
+python3 "<插件路径>/hooks/scripts/lib/history.py" .regress fields
 ```
 
 ## 输出格式

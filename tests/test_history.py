@@ -820,3 +820,67 @@ def test_bypass_cli_separates_proxy_and_manual(tmp_path):
     assert "2 个" in out.stdout and "门禁代理 1 / 显式确认 1" in out.stdout
     assert "冷开 50%" in out.stdout and "写了原因 50%" in out.stdout
     assert "没有窗口记录" in out.stdout and "热修" in out.stdout
+
+
+# ─── v2.8.39（批242）：字段衰变报告与准入回执的消费闭环 ─────────────────
+# 背景：自仓 207 份清单里 ADR 0 份有内容、自决项覆盖 2%、假设 2%——冷字段的
+# 通病是靠善意填写、没人读。报告只出读数，删不删字段等读数出来再裁。
+
+import history as h  # noqa: E402  上方按名导入了旧函数；批242 的新动词用模块名调
+
+
+def _mf(rd, name, text):
+    rd.mkdir(parents=True, exist_ok=True)
+    (rd / name).write_text(text, encoding="utf-8")
+
+
+def test_field_usage_counts_only_real_content(tmp_path):
+    """键在值为空不算填；正文只有模板占位或一个「无」字不算写了。"""
+    rd = tmp_path / ".regress" / "manifests"
+    _mf(rd, "a.md", "---\nid: A\nassumptions: []\nfragile_points:\n- id: V1\n---\n"
+                    "# A\n\n## 验收标准\n\n- When 条件，则 结果（验：echo ok）\n")
+    _mf(rd, "b.md", "---\nid: B\n---\n# B\n\n## 假设账本\n\n{{H1 占位}}\n")
+    _mf(rd, "c.md", "---\nid: C\nassumptions:\n- 第一个假设\n---\n# C\n\n## 假设账本\n\n"
+                    "| H1 | 真实内容写在这里而且足够长 |\n")
+    _mf(rd, "broken.md", "没有 frontmatter 的坏清单\n")
+    fu = h.field_usage(str(tmp_path / ".regress"))
+    assert fu["manifests"] == 3
+    assert fu["frontmatter"]["assumptions"] == {"present": 2, "filled": 1}
+    assert fu["frontmatter"]["fragile_points"]["filled"] == 1
+    assert fu["sections"]["假设账本"] == {"present": 2, "filled": 1}
+    assert fu["sections"]["验收标准"] == {"present": 1, "filled": 1}
+    text = h.format_field_usage(str(tmp_path / ".regress"))
+    assert "assumptions：填了 1/3（覆盖 33%；出现的 2 份里 1 份有内容）" in text
+    assert "❄️" not in text, "三份里一份有内容不算冷"
+    # 再来十份都没这个键：覆盖率掉到一成以下才标冷
+    for i in range(10):
+        _mf(rd, f"m{i}.md", f"---\nid: M{i}\n---\n# M{i}\n")
+    text = h.format_field_usage(str(tmp_path / ".regress"))
+    assert "❄️ assumptions：填了 1/13（覆盖 8%" in text
+    assert "❄️ 假设账本：填了 1/13" in text
+    assert h.field_usage(str(tmp_path / "nowhere"))["manifests"] == 0
+
+
+def test_entry_echo_counts_unconsumed_reports(tmp_path):
+    """回执点名之后，同一清单仍被门禁以同类原因拦下 = 回执当时没被消费。
+    点名之前发生的拦截不算；没有回执就不出这一段。"""
+    rg = str(tmp_path / ".regress")
+    _mf(tmp_path / ".regress" / "journal", "events.jsonl", "\n".join(json.dumps(e) for e in (
+        {"ts": "2026-01-01T00:00:00", "kind": "entry_report", "manifest_id": "R1",
+         "decisions": 0, "unrecorded": True, "missing": ["acceptance"], "rule_hits": 2},
+        {"ts": "2099-01-01T00:00:00", "kind": "entry_report", "manifest_id": "R2",
+         "decisions": 1, "unrecorded": False, "missing": ["scan_missing"], "rule_hits": 0},
+    )) + "\n")
+    h.record(rg, "commit_blocked", "R1", reason="acceptance_open")     # 在回执之后
+    h.record(rg, "commit_blocked", "R2", reason="scan_missing")        # 在回执之前
+    h.record(rg, "commit_blocked", "R1", reason="test_failed")         # 不是同类原因
+    echo = h.entry_echo(rg)
+    assert echo["reports"] == 2 and echo["still_blocked"] == 1
+    assert echo["named"] == {"acceptance": 1, "scan_missing": 1}
+    assert echo["unrecorded"] == 1 and echo["decisions"] == 1 and echo["rule_hits"] == 2
+    text = h.format_entry_echo(echo)
+    assert "点名后仍被拦 1 次" in text and "回执当时没被消费" in text
+    empty = tmp_path / "empty"
+    (empty / ".regress" / "manifests").mkdir(parents=True)
+    _mf(empty / ".regress" / "manifests", "a.md", "---\nid: A\n---\n# A\n")
+    assert "准入回执" not in h.format_field_usage(str(empty / ".regress"))

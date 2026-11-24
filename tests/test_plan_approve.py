@@ -594,3 +594,158 @@ def test_revive_guard_different_content_passes(tmp_path):
     r3 = _approve_m(proj, "R3.md", "--provisional", "--advisor", "无方向性异议")
     assert r3.returncode == 0, r3.stderr
     assert "复活闸" not in r3.stderr
+
+
+# ─── v2.8.39（批242）：准入回执——AI 自决项、缺件前移、规律召回 ──────────
+# 背景：自仓 202 份清单里 ambiguities_resolved 98% 为空——入口钩子每次都在检测
+# 模糊词，AI 的自决却从不写进清单，人扫卡片时看不到 AI 替自己做了什么；判据缺
+# （验：命令）这类准入条件要到提交时才被拦，那时活已经干完。
+
+_ENTRY_HEAD = """---
+id: R1
+requirement: "t"
+status: planning
+tier: {tier}
+rollback: git revert
+scan:
+  entry: x
+{scan}
+boundary:
+{boundary}
+{decisions}
+planned_changes:
+  - id: F1
+    file: "src/a.py"
+    type: method-logic
+actual_changes: []
+---
+# R1
+
+## 验收标准
+
+{acc}
+"""
+
+_DECIDED = ("ambiguities_resolved:\n"
+            "- point: 要不要改接口\n  ai_choice: 不改\n  basis: 现有调用方三处\n"
+            "- point: 默认值\n  ai_choice: 沿用 30\n  basis: 配置里的注释")
+
+
+def _entry_manifest(proj, tier="M", decisions=None, scan="  test: x\n  card: x",
+                    boundary="  include:\n  - src/a.py",
+                    acc="- When 条件，则 结果（验：echo ok）"):
+    body = _ENTRY_HEAD.format(tier=tier, scan=scan, boundary=boundary,
+                              decisions=decisions or "", acc=acc)
+    p = proj / ".regress" / "manifests" / "R1.md"
+    p.write_text(body, encoding="utf-8")
+    return p
+
+
+def test_entry_report_lists_ai_decisions(tmp_path):
+    """自决项逐条可见：歧义点、AI 的选择、依据。"""
+    proj = make_proj(tmp_path)
+    _entry_manifest(proj, decisions=_DECIDED)
+    r = run_approve(proj, journal="on")
+    assert r.returncode == 0, r.stderr
+    assert "AI 替你做的决定：2 条" in r.stdout
+    assert "要不要改接口 → 不改（依据：现有调用方三处）" in r.stdout
+    ev = [e for e in journal_events(proj) if e.get("kind") == "entry_report"]
+    assert ev and ev[0]["decisions"] == 2 and ev[0]["unrecorded"] is False
+
+
+def test_entry_report_says_zero_decisions(tmp_path):
+    proj = make_proj(tmp_path)
+    _entry_manifest(proj, decisions="ambiguities_resolved: []")
+    r = run_approve(proj)
+    assert r.returncode == 0, r.stderr
+    assert "零自决" in r.stdout and "未记录" not in r.stdout
+
+
+def test_entry_report_distinguishes_unrecorded_from_zero(tmp_path):
+    """键不在清单里是「没记录」，键在而列表为空才是「确认过没有歧义」——
+    98% 为空的字段一律读成没有歧义，冷字段的病就被读数掩盖了。"""
+    proj = make_proj(tmp_path)
+    _entry_manifest(proj)                      # 没有 ambiguities_resolved 这个键
+    r = run_approve(proj, journal="on")
+    assert r.returncode == 0, r.stderr
+    assert "AI 自决项：未记录" in r.stdout and "零自决" not in r.stdout
+    ev = [e for e in journal_events(proj) if e.get("kind") == "entry_report"]
+    assert ev and ev[0]["unrecorded"] is True and ev[0]["decisions"] == 0
+
+
+def test_entry_report_names_missing_pieces(tmp_path):
+    """三类缺件在批准时点名，且与门禁同一套提取函数；S 档不查判据与全貌。"""
+    proj = make_proj(tmp_path)
+    _entry_manifest(proj, scan="  test: x\n", boundary="  include: []",
+                    acc="- When 条件，则 结果")
+    r = run_approve(proj, journal="on")
+    assert r.returncode == 0, r.stderr
+    assert "1 条判据缺（验：命令）" in r.stdout
+    assert "全貌三行缺 card" in r.stdout
+    assert "开发边界为空" in r.stdout
+    ev = [e for e in journal_events(proj) if e.get("kind") == "entry_report"]
+    assert sorted(ev[0]["missing"]) == ["acceptance", "boundary_empty", "scan_missing"]
+    s = make_proj(tmp_path / "s-tier")
+    (s / ".regress" / "manifests" / "R1.md").write_text(
+        _ENTRY_HEAD.format(tier="S", scan="  test: x\n", boundary="  include: []",
+                           decisions="", acc="- When 条件，则 结果"), encoding="utf-8")
+    rs = run_approve(s)
+    assert rs.returncode == 0, rs.stderr
+    assert "判据缺" not in rs.stdout and "全貌三行缺" not in rs.stdout
+    assert "开发边界为空" in rs.stdout            # 边界不分档：守卫无物可守
+    clean = make_proj(tmp_path / "clean")
+    _entry_manifest(clean, decisions="ambiguities_resolved: []")
+    rc = run_approve(clean)
+    assert "⚠️" not in rc.stdout, rc.stdout
+
+
+def _ledger(proj):
+    import importlib.util as ilu
+    spec = ilu.spec_from_file_location(
+        "rl-242", os.path.join(os.path.dirname(SCRIPT), "rules_ledger.py"))
+    m = ilu.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def test_entry_report_surfaces_rule_hits(tmp_path):
+    """清单的改动面命中地层规律——召回结果是脆弱点的现成候选。"""
+    proj = make_proj(tmp_path)
+    _entry_manifest(proj, decisions="ambiguities_resolved: []")
+    _ledger(proj).record(str(proj), "改 src/a.py 时容易漏改 src/b.py", occurrences=2)
+    r = run_approve(proj)
+    assert r.returncode == 0, r.stderr
+    assert "地层规律命中 1 条" in r.stdout and "改 src/a.py 时容易漏改" in r.stdout
+
+
+def test_entry_report_survives_broken_ledger(tmp_path):
+    """账本缺失或损坏：回执照常输出其余部分，批准与临行不受一个增强功能拖累。"""
+    proj = make_proj(tmp_path)
+    _entry_manifest(proj, decisions=_DECIDED)
+    (proj / ".regress" / "rules-ledger.json").write_text("{坏的", encoding="utf-8")
+    r = run_approve(proj)
+    assert r.returncode == 0, r.stderr
+    assert "AI 替你做的决定：2 条" in r.stdout
+    # 没有账本、也没有自决项的 S 档清单照样能临行
+    s = make_proj(tmp_path / "s")
+    (s / ".regress" / "manifests" / "R1.md").write_text(
+        _ENTRY_HEAD.format(tier="S", scan="  test: x\n  card: x",
+                           boundary="  include:\n  - src/a.py", decisions="",
+                           acc="- When 条件，则 结果（验：echo ok）"), encoding="utf-8")
+    _seed_review_fossil(s)
+    rp = run_approve(s, "--provisional", "--advisor", "无异议", journal="on")
+    assert rp.returncode == 0, rp.stderr
+    assert "AI 自决项：未记录" in rp.stdout
+
+
+def test_provisional_push_body_carries_decisions(tmp_path):
+    """临行推送正文带上自决项——人不在屏前也能在否决窗里看见 AI 自决了什么。"""
+    import importlib.util as ilu
+    spec = ilu.spec_from_file_location("pa-242", SCRIPT)
+    pa = ilu.module_from_spec(spec)
+    spec.loader.exec_module(pa)
+    report = "AI 替你做的决定：2 条\n  · 要不要改接口 → 不改（依据：三处）\n" + "填充\n" * 12
+    body = pa._provisional_push_body("备注", "判据段", report)
+    assert body.startswith("备注\n判据段")
+    assert "要不要改接口 → 不改" in body
+    assert body.count("\n") <= 2 + 8            # 回执最多带前 8 行进推送

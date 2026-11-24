@@ -152,6 +152,13 @@ changes until you `/regress-init`). Once a manifest is active:
   just "误报 #12" or "V3 通过" in the conversation resolves the pending
   verdict or records a sensory reading, and the gate now requires that
   sensory fossil to say *pass*.
+- **The approval receipt reads the manifest back to you**: every decision
+  the AI made on your behalf (`ambiguities_resolved`), what is missing
+  before the gate would block it (acceptance rows without a verify
+  command, empty scan lines, empty boundary), and which recorded lessons
+  match the planned files. `history.py fields` reports how often each
+  manifest field and section is actually filled, and whether the receipts
+  it named were ever acted on.
 
 Note on `RG_*` env switches: hooks registered via `launcher.js` run in a
 **sanitized environment** (v1.69) — `RG_*`/`WECOM_*`/`GIT_*` variables set
@@ -220,7 +227,7 @@ MIT. Third-party: none at runtime (stdlib only).
 
 **实况（由 gen_reference.py 生成，勿手改本区）**
 
-- 命令：16 个 · hook 注册：12 个事件条目 · 测试函数：1268 个
+- 命令：16 个 · hook 注册：12 个事件条目 · 测试函数：1277 个
 
 | 命令 | 说明 |
 |---|---|

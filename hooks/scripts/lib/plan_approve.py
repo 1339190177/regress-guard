@@ -283,6 +283,129 @@ def _ears_display(manifest_path, tier):
             + "\n".join(lines)), len(rows)
 
 
+def _entry_report(path, mdir, fm, mid):
+    """准入回执（v2.8.39 批242）：批准与临行都走这里，只报不拦。
+
+    冷字段的通病是靠善意填写、没人读。ambiguities_resolved 的结构本来是对的
+    （歧义点、AI 的选择、依据），只是没有任何东西去读它——人扫卡片时看不到 AI
+    替自己做了哪些决定。这里给它一个读者。同一套门禁判据也在这里先报一遍：
+    判据缺验命令、全貌三行缺行、开发边界为空，提交时才拦就晚了，活已经干完。
+
+    「未记录」与「零自决」分开写（顾问预审）：键不在清单里是没记录，键在而
+    列表为空才是确认过没有歧义——98% 为空的字段一律读成「没有歧义」，冷字段
+    的病就被读数掩盖了。
+
+    返回 (回执文本, 化石字段)。fm 是 frontmatter 的文本块（manifest_fields 口径）。"""
+    from manifest_parser import ears_extract, parse_frontmatter
+    lines, missing = [], []
+    try:
+        data = parse_frontmatter(path) or {}
+    except Exception:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    # 一、AI 替人做的决定
+    has_key = "ambiguities_resolved" in data
+    amb = data.get("ambiguities_resolved")
+    if not data:
+        # 结构化解析整份失败：退到块解析器只看这一个键
+        has_key = bool(block_value(fm, "ambiguities_resolved", "point"))
+        amb = None
+    amb_list = amb if isinstance(amb, list) else []
+    unrecorded = not has_key
+    if unrecorded:
+        lines.append("AI 自决项：未记录（清单里没有 ambiguities_resolved——入口若检测到"
+                     "模糊词，AI 替人做的选择没有被写下来）")
+    elif amb_list:
+        lines.append(f"AI 替你做的决定：{len(amb_list)} 条"
+                     + ("（列前 5 条）" if len(amb_list) > 5 else ""))
+        for a in amb_list[:5]:
+            if isinstance(a, dict):
+                lines.append(f"  · {a.get('point', '?')} → {a.get('ai_choice', '?')}"
+                             f"（依据：{a.get('basis') or '未写'}）")
+            else:
+                lines.append(f"  · {str(a)[:80]}")
+    else:
+        lines.append("AI 自决项：零自决（清单写明没有歧义）")
+    # 二、本项目的填写率——趋势比单次读数容易被感知
+    try:
+        from history import field_usage
+        fu = field_usage(os.path.dirname(mdir))
+        if fu and fu.get("manifests"):
+            def _cov(key):
+                row = fu["frontmatter"].get(key)
+                return f"{row['filled'] / fu['manifests']:.0%}" if row else "0%"
+            lines.append(f"本项目填写率：自决项 {_cov('ambiguities_resolved')} / "
+                         f"假设 {_cov('assumptions')} / 脆弱点 {_cov('fragile_points')}"
+                         f"（清单 {fu['manifests']} 份）")
+    except Exception:
+        pass
+    # 三、缺件——与门禁同一套提取函数，只报不拦
+    tier = (field(fm, "tier") or "").upper()
+    if tier in ("M", "L"):
+        present, rows = ears_extract(path)
+        if not present:
+            lines.append("⚠️ 没有「## 验收标准」节——提交时会被拦，现在补")
+            missing.append("acceptance")
+        else:
+            no_verify = [r for r in rows if "（验：" not in r]
+            if no_verify:
+                lines.append(f"⚠️ {len(no_verify)} 条判据缺（验：命令）——提交时会被拦，现在补：")
+                missing.append("acceptance")
+                for r in no_verify[:3]:
+                    lines.append("  · " + r[:70])
+        scan = data.get("scan") if isinstance(data.get("scan"), dict) else {}
+        lack = [k for k in ("entry", "test", "card") if not str(scan.get(k) or "").strip()]
+        if lack:
+            lines.append(f"⚠️ 全貌三行缺 {'、'.join(lack)}——提交时会被拦，现在补")
+            missing.append("scan_missing")
+    boundary = data.get("boundary") if isinstance(data.get("boundary"), dict) else {}
+    if not (boundary.get("include") or []):
+        lines.append("⚠️ 开发边界为空——边界守卫无物可守，任何文件都能改")
+        missing.append("boundary_empty")
+    # 四、地层规律按清单召回——召回结果是脆弱点的现成候选
+    hits_n = 0
+    try:
+        from rules_ledger import match, query_from_manifest
+        project_dir = journal._find_project_dir(mdir)
+        hits = match(project_dir, query_from_manifest(path), top=3) if project_dir else []
+        hits_n = len(hits)
+        if hits:
+            lines.append(f"地层规律命中 {hits_n} 条——建议逐条挂牌为脆弱点"
+                         "（verify 用规律自带的检查）:")
+            for h in hits:
+                lines.append(f"  · {str(h.get('sig', ''))[:72]}（hits {h.get('hits', 0)}）")
+    except Exception:
+        hits_n = 0    # 账本缺失或损坏：回执照常输出其余部分
+    return "\n".join(lines), {"manifest_id": mid, "decisions": len(amb_list),
+                              "unrecorded": unrecorded, "missing": missing,
+                              "rule_hits": hits_n}
+
+
+def _emit_entry_report(path, mdir, fm, mid):
+    """打印准入回执、落 entry_report 化石；返回回执文本。失败返回空串——回执是增强。"""
+    try:
+        report, fossil = _entry_report(path, mdir, fm, mid)
+    except Exception:
+        return ""
+    if report:
+        print(report)
+    try:
+        journal_append("entry_report", start_dir=mdir, **fossil, **_run_kw(fm))
+    except Exception:
+        pass
+    return report
+
+
+def _provisional_push_body(note, ears_block, report):
+    """临行推送正文：备注、判据段、准入回执（最多前 8 行——自决项要与判据一起
+    进否决窗，但推送不是终端）。"""
+    body = "\n".join(x for x in ((note or "预授权任务临行"), ears_block,
+                                 "\n".join(report.splitlines()[:8]) if report else "")
+                     if x)
+    return body.strip()
+
+
 def main():
     ap = argparse.ArgumentParser(description="清单状态转写器（批准/取消/受阻/解阻）")
     ap.add_argument("manifest", help="清单路径 (.regress/manifests/*.md)")
@@ -419,11 +542,14 @@ def main():
         ears_block, ears_n = _ears_display(path, field(fm, "tier"))
         if ears_block:
             print(ears_block)
+        # v2.8.39 批242：准入回执——AI 替人做的决定、当场点名的缺件、规律命中；
+        # 自决项随否决窗推送一起走，人扫卡片时看得见
+        report = _emit_entry_report(path, mdir, fm, mid)
         try:
             from notify import notify as _notify
             _notify(os.path.dirname(os.path.dirname(mdir)), "chat",
                     f"🚀 临行 {mid}（否决窗内）",
-                    ((args.note or "预授权任务临行") + "\n" + ears_block).strip())
+                    _provisional_push_body(args.note, ears_block, report))
         except Exception:
             pass
         print(f"🚀 已临行：{mid} → in-progress（否决窗内，直到 done）")
@@ -501,11 +627,14 @@ def main():
     # 批152：批准回执带 EARS 判据段（M/L）——判据前置的轻量机器位
     if ears_block:
         print(ears_block)
+    # 批242：准入回执——同一套门禁判据，从提交时前移到批准时（只报不拦）
+    report = _emit_entry_report(path, mdir, fm, mid)
     try:
         from notify import notify as _notify2
         _notify2(os.path.dirname(os.path.dirname(mdir)), "chat",
                  f"📋 已批准 {mid}",
-                 ((note or "") + "\n" + ears_block).strip()[:600])
+                 ((note or "") + "\n" + ears_block
+                  + ("\n" + report if report else "")).strip()[:900])
     except Exception:
         pass
     print(f"✅ 已批准：{mid} → in-progress（approved.at={at}）")
