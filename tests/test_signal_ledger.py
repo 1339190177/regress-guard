@@ -318,3 +318,129 @@ def test_cli_accepts_project_root(tmp_path):
     assert "注册表损坏" in corrupt
     registry = cli(str(proj), "gates")
     assert "[safety] test_failed" in registry and "本项目开火 1 次" in registry
+
+
+# ── 衰减律的入口侧：提示静音与恢复（v2.8.36 批239）────────────────────
+
+def _seed(rd, short_prompts, would, muted=None):
+    """铺一天账本：短输入 n 条，ambig 命中 k 次。"""
+    ledger = sl.new_ledger()
+    ledger["days"] = {_today(0): {"prompts": {"short": short_prompts, "long": 0},
+                                  "hints": {"ambig": {"would": [would, 0], "shown": [would, 0]}}}}
+    if muted:
+        ledger["muted"] = muted
+    (rd / sl.LEDGER_NAME).write_text(json.dumps(ledger, ensure_ascii=False), encoding="utf-8")
+
+
+def _signals(rd, **cfg):
+    (rd / "config.json").write_text(json.dumps({"signals": cfg}), encoding="utf-8")
+
+
+def test_wilson_is_honest_about_small_samples():
+    """4 条命中 4 条，下界只有 0.51——不是「十拿九稳」。"""
+    lo, hi = sl.wilson(4, 4)
+    assert 0.5 < lo < 0.56 and hi == 1.0
+    lo, hi = sl.wilson(110, 120)
+    assert lo > 0.8 and lo < hi <= 1.0
+    assert sl.wilson(0, 0) == (None, None)
+
+
+def test_noisy_hint_is_muted(tmp_path):
+    rd = tmp_path / ".regress"
+    rd.mkdir()
+    _seed(rd, 120, 110)
+    muted, transitions = sl.decay_step(str(rd), ["ambig"])
+    assert muted == {"ambig"}
+    assert [t["kind"] for t in transitions] == ["signal_demoted"]
+    assert transitions[0]["mode"] == "on" and transitions[0]["n"] == 120
+    assert sl.load(str(rd))["muted"] == {"ambig": _today()}
+
+
+def test_small_sample_is_not_judged(tmp_path):
+    """样本不足维持现状——常响到 100% 也不判，账本攒够数再说。"""
+    rd = tmp_path / ".regress"
+    rd.mkdir()
+    _seed(rd, 4, 4)
+    assert sl.decay_step(str(rd), ["ambig"]) == (set(), [])
+    assert sl.load(str(rd))["muted"] == {}
+
+
+def test_muted_hint_revives_below_low(tmp_path):
+    rd = tmp_path / ".regress"
+    rd.mkdir()
+    _seed(rd, 150, 30, muted={"ambig": _today(-3)})
+    muted, transitions = sl.decay_step(str(rd), ["ambig"])
+    assert muted == set()
+    assert [t["kind"] for t in transitions] == ["signal_revived"]
+    assert "ambig" not in sl.load(str(rd))["muted"]
+
+
+def test_hysteresis_band_keeps_state(tmp_path):
+    """命中率落在上下限之间（52/120：下界约 0.43、上界约 0.60）：没静音的不新判，
+    已静音的不恢复——一个阈值会让提示在边界上反复开关。"""
+    rd = tmp_path / ".regress"
+    rd.mkdir()
+    _seed(rd, 120, 52)
+    assert sl.decay_step(str(rd), ["ambig"]) == (set(), [])
+    _seed(rd, 120, 52, muted={"ambig": _today(-1)})
+    muted, transitions = sl.decay_step(str(rd), ["ambig"])
+    assert muted == {"ambig"} and transitions == []
+
+
+def test_pinned_hint_never_muted(tmp_path):
+    """安全网式的提示常响也得响；配置只能加钉，不能减钉。"""
+    rd = tmp_path / ".regress"
+    rd.mkdir()
+    ledger = sl.new_ledger()
+    ledger["days"] = {_today(0): {"prompts": {"short": 120, "long": 0},
+                                  "hints": {"heavy_task": {"would": [120, 0], "shown": [120, 0]}}}}
+    (rd / sl.LEDGER_NAME).write_text(json.dumps(ledger), encoding="utf-8")
+    assert sl.decay_step(str(rd), ["heavy_task"]) == (set(), [])
+
+
+def test_always_show_pin_unmutes_stale_entry(tmp_path):
+    rd = tmp_path / ".regress"
+    rd.mkdir()
+    _seed(rd, 120, 110, muted={"ambig": _today(-1)})
+    _signals(rd, always_show=["ambig"])
+    assert sl.decay_step(str(rd), ["ambig"]) == (set(), [])
+    assert "ambig" not in sl.load(str(rd))["muted"], "后来被钉住的提示不该留在静音名单里"
+
+
+def test_shadow_mode_marks_but_never_mutes(tmp_path):
+    """影子模式只记变化不静音；同一个提示每天最多记一次。"""
+    rd = tmp_path / ".regress"
+    rd.mkdir()
+    _seed(rd, 120, 110)
+    _signals(rd, hint_decay="shadow")
+    muted, transitions = sl.decay_step(str(rd), ["ambig"])
+    assert muted == set()
+    assert [t["kind"] for t in transitions] == ["signal_demoted"]
+    assert transitions[0]["mode"] == "shadow"
+    assert sl.decay_step(str(rd), ["ambig"]) == (set(), [])
+    assert sl.load(str(rd))["muted"] == {}
+
+
+def test_hint_decay_kill_switch(tmp_path):
+    rd = tmp_path / ".regress"
+    rd.mkdir()
+    _seed(rd, 120, 110, muted={"ambig": _today(-1)})
+    _signals(rd, hint_decay="on", decay="off")
+    assert sl.decay_step(str(rd), ["ambig"]) == (set(), [])
+
+
+def test_hook_applies_muting_end_to_end(tmp_path):
+    """已装的入口钩子在噪声提示静音后：那一行不返回给会话，其余提示照常；
+    被静音的提示命中照记、展示不记。"""
+    proj = tmp_path / "proj"
+    rd = proj / ".regress"
+    rd.mkdir(parents=True)
+    (tmp_path / "tmp").mkdir()
+    _seed(rd, 120, 110)
+    p = _run_hook(proj, "把所有按钮都改成蓝色，可能好看点", tmp_path / "tmp")
+    assert p.returncode == 0, p.stderr
+    out = p.stdout
+    assert "需求含模糊词" not in out and "检测到变更需求" in out
+    day = sl.load(str(rd))["days"][_today()]
+    assert day["hints"]["ambig"] == {"would": [111, 0], "shown": [110, 0]}
+    assert day["hints"]["change_request"]["shown"] == [1, 0]

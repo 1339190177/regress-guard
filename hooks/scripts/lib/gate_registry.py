@@ -18,11 +18,35 @@
 「标本」一栏按各条拦截话术里的版本号与批号转写，没有逐条回溯到原始病例
 提交——够用来找逃生口，不够当考古引用。
 """
+import json
 import os
 import re
 
 CLASSES = ("safety", "form", "hygiene")
 DEFAULT_RETIRE_DAYS = {"safety": 0, "form": 180, "hygiene": 180}
+# 衰减律（v2.8.36 批239）能动的范围：只有形式与卫生类规则可以休眠。
+DEMOTABLE_CLASSES = ("form", "hygiene")
+# 永不静音的入口提示：它们是安全网，常响也得响。配置 signals.always_show 只能加不能减。
+PINNED_HINTS = ("scout_escalate", "correction", "heavy_task")
+
+
+def signals_cfg(regress_dir):
+    """config.json 的 signals 节（dict）。读不到或坏了返回空 dict——衰减律按
+    默认值走，而默认的门禁休眠是影子模式，所以配置坏了等于不动作。"""
+    try:
+        with open(os.path.join(regress_dir, "config.json"), encoding="utf-8") as f:
+            cfg = json.load(f).get("signals")
+        return cfg if isinstance(cfg, dict) else {}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def decay_enabled(regress_dir):
+    """衰减律总开关：config signals.decay=off 或环境变量 RG_SIGNAL_DECAY=off 关。
+    关掉后门禁休眠与提示静音都不判定，行为与衰减律出现之前相同。"""
+    if os.environ.get("RG_SIGNAL_DECAY", "").lower() in ("off", "0", "false"):
+        return False
+    return str(signals_cfg(regress_dir).get("decay", "on")).lower() not in ("off", "0", "false")
 
 # 提示号 → (识别子串, 一句话说明)。识别子串取提醒正文里不变的片段——
 # 提醒文案的其余部分会随版本改写，这一个是契约面。

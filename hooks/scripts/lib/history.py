@@ -679,11 +679,29 @@ def format_signals(regress_dir, days=30):
     unreg = [r["id"] for r in g["gates"] if not r["registered"]]
     if unreg:
         lines.append("  ⚠️ 未登记的拦截原因：" + "、".join(unreg))
+    # 批239：休眠与静音是读数产生的动作，读数里也要看得见它们此刻的状态
+    try:
+        from gate_dormancy import dormant_set, gate_mode
+        gm = gate_mode(regress_dir)
+        if gm != "off":
+            how = "只标记不动作" if gm == "shadow" else "放行一次后唤醒"
+            sleeping = sorted(dormant_set(regress_dir))
+            lines.append(f"  门禁休眠（模式 {gm}：{how}）："
+                         + ("、".join(sleeping) if sleeping else "无"))
+        else:
+            lines.append("  门禁休眠：衰减律已关")
+    except Exception:
+        pass
     p = h["prompts"]
     lines.append(f"  入口提示（近 {h['days']} 天，{h['days_covered']} 天有数）："
                  f"短输入 {p.get('short', 0)} 条、长输入 {p.get('long', 0)} 条")
     if not h["hints"]:
         lines.append("    暂无命中记录")
+    from signal_ledger import load as _load_ledger
+    muted = (_load_ledger(regress_dir).get("muted") or {})
+    if muted:
+        lines.append("  已静音的入口提示："
+                     + "、".join(f"{k}（自 {v}）" for k, v in sorted(muted.items())))
     for hid, row in sorted(h["hints"].items(), key=lambda kv: -(kv[1]["short"]["would"])):
         desc = HINTS.get(hid, ("", "未登记"))[1]
         parts = []
@@ -692,7 +710,8 @@ def format_signals(regress_dir, days=30):
             rate = row[s]["would_rate"]
             shown = row[s]["shown"]
             parts.append(f"{s} 命中 {w}（{_pct(rate) if rate is not None else '—'}，展示 {shown}）")
-        lines.append(f"    [{hid}] {desc}：" + "；".join(parts))
+        mark = " 🔇 已静音" if hid in muted else ""
+        lines.append(f"    [{hid}]{mark} {desc}：" + "；".join(parts))
     return "\n".join(lines)
 
 

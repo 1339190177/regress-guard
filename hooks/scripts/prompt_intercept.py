@@ -48,6 +48,38 @@ PLAN_INTENT_RE = re.compile(
 # 最小需求长度
 MIN_REQUIREMENT_LEN = 15
 
+# v2.8.36 批239：模糊词、计划性、变更三类提示只看「用户自己的那句话」，且分析类
+# 请求与可行性提问不发。标本（2026-11-24 同一会话）：4 条需求 4 次触发「需求含
+# 模糊词」，其中 3 次把写总结、做反思、问可行性判成了计划性需求——提醒正文里的
+# 高频词（都/应该/可能/这个/之前）与粘贴材料里的词都被当成了用户在下指令。
+# 长输入多是「一句话 + 粘贴的材料」或「材料 + 一句话」，头尾都留着，中段不算。
+MATERIAL_CHARS = 600
+_OWN_HEAD_CHARS, _OWN_TAIL_CHARS = 80, 120
+_ANALYSIS_RE = re.compile(
+    r"提炼|总结|汇总|对比|比较|评估|评审|审查|分析|反思|解释|说明|翻译|润色|改写|"
+    r"归纳|概括|评价|梳理|回顾|研读|解读|看看|看一下")
+# 硬改动动词：与分析词同时出现时改动优先——「总结改动点，然后新增一节文档」是指令
+_HARD_CHANGE_RE = re.compile(
+    r"修改|改成|改掉|改为|改动|重写|新增|增加|添加|加上|删掉|删除|删去|重构|去掉|"
+    r"替换|迁移|实现|修复|创建|生成|接入|移植|合并|拆分|重命名")
+_FEASIBILITY_RE = re.compile(r"能否|能不能|可否|可不可以|是否可以|可不可能|有没有可能")
+
+
+def _own_words(clean):
+    """用户自己的话：短输入整句；长输入取头尾两段。"""
+    if len(clean) < MATERIAL_CHARS:
+        return clean
+    return clean[:_OWN_HEAD_CHARS] + " " + clean[-_OWN_TAIL_CHARS:]
+
+
+def _is_readonly_request(clean):
+    """读与分析类输入：可行性提问（以问号收尾），或含分析动词且没有硬改动动词。
+    这类输入不产生返工风险，模糊词与计划纪律的提醒只是噪声。"""
+    own = _own_words(clean).strip()
+    if own.endswith(("?", "？")) and _FEASIBILITY_RE.search(own):
+        return True
+    return bool(_ANALYSIS_RE.search(own)) and not _HARD_CHANGE_RE.search(own)
+
 
 def _session_tag():
     """会话标签（批234）：钩子进程带会话 env 时有值；没有则空串（退回按项目共用）。"""
@@ -349,13 +381,15 @@ def analyze_prompt(text):
             f"建议先 /regress-plan 让 AI 解析需求、补全上下文后再动手。"
         )
 
-    # 3. 模糊词检测
+    # 3. 模糊词检测（批239：只看用户自己的话；分析与提问类输入不发）
     found_ambiguous = []
+    _own = _own_words(clean)
+    _readonly = _is_readonly_request(clean)
     for pattern in AMBIGUOUS_PATTERNS:
-        m = re.search(pattern, clean)
+        m = re.search(pattern, _own)
         if m:
             found_ambiguous.append(m.group(0))
-    if found_ambiguous:
+    if found_ambiguous and not _readonly:
         reminders.append(
             f"💡 需求含模糊词（{', '.join(set(found_ambiguous))}）——"
             f"AI 会先解析歧义、做假设、只问关键分歧。"
@@ -366,8 +400,8 @@ def analyze_prompt(text):
     #     的宿主，治理本质（计划先于实施+人类批准是边界钥匙）由此提醒面复刻
     #     ——ZCode 侧同样受益（原生计划模式的纪律前移到入口）。只对接入
     #     项目（有 .regress）提醒，闲聊词形不刷屏。
-    if PLAN_INTENT_RE.search(clean) and "/regress-" not in text \
-            and _project_has_regress():
+    if (PLAN_INTENT_RE.search(_own) and "/regress-" not in text
+            and not _readonly and _project_has_regress()):
         reminders.append(
             "🧭 计划性需求——先立清单等批准（计划模式纪律）：AI 应先出计划清单"
             "（/regress-plan 语义：需求复述+边界+验收判据），你批准（回复「批准」"
@@ -398,8 +432,8 @@ def analyze_prompt(text):
             search_dir = parent
 
         if (has_regress and "/regress-" not in text
-                and re.search(CHANGE_VERBS, clean)
-                and len(clean) >= MIN_REQUIREMENT_LEN):
+                and re.search(CHANGE_VERBS, _own)
+                and len(clean) >= MIN_REQUIREMENT_LEN and not _readonly):
             reminders.append(
                 "📋 检测到变更需求——AI 会先解析需求+分析改动点（/regress-plan 逻辑），"
                 "不需要你手动触发。"
@@ -519,13 +553,14 @@ def _find_regress_dir(start):
     return None
 
 
-def _record_hint_signals(prompt_text, reminders, shown):
+def _record_hint_signals(prompt_text, reminders, shown_ids=None):
     """提示计数账本（v2.8.35 批238）。一次输入记一行：输入数加一，每条命中的
     提示命中加一，真的返回给会话了的展示再加一。只记提示号与计数，输入文本
     一个字都不落盘（长短层只用来分层）。
 
     没有提示也要记——否则「这条提示多久响一次」没有分母。
-    对不上登记表的提醒记 UNREGISTERED，契约测试负责判红。"""
+    对不上登记表的提醒记 UNREGISTERED，契约测试负责判红。
+    shown_ids 为 None 表示全部展示了。"""
     pd = (os.environ.get("ZCODE_PROJECT_DIR")
           or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
     regress_dir = _find_regress_dir(pd)
@@ -534,7 +569,30 @@ def _record_hint_signals(prompt_text, reminders, shown):
     from gate_registry import UNREGISTERED, hint_id_for
     from signal_ledger import record_prompt
     ids = [hint_id_for(r) or UNREGISTERED for r in reminders]
-    return record_prompt(regress_dir, ids, prompt_text, shown=shown)
+    return record_prompt(regress_dir, ids, prompt_text, shown_ids=shown_ids)
+
+
+def _apply_hint_decay(project_dir, reminders):
+    """提示静音（v2.8.36 批239，衰减律的入口侧）。常响的提示不再返回给会话，
+    但照常计数。返回 (返回给会话的提醒, 它们的提示号集合, 状态变化)。
+    没接入治理、判定失败，一律照常展示。"""
+    regress_dir = _find_regress_dir(project_dir)
+    if not regress_dir or not reminders:
+        return reminders, None, []
+    from gate_registry import hint_id_for
+    from signal_ledger import decay_step
+    ids = [hint_id_for(r) for r in reminders]
+    muted, transitions = decay_step(regress_dir, ids)
+    for t in transitions:
+        try:
+            journal_append(t["kind"], hint=t["hint"], mode=t["mode"], n=t["n"],
+                           would=t["would"], lower_bound=t["lower_bound"],
+                           upper_bound=t["upper_bound"])
+        except Exception:
+            pass
+    shown = [r for r, h in zip(reminders, ids) if h not in muted]
+    shown_ids = {h for r, h in zip(reminders, ids) if h not in muted}
+    return shown, shown_ids, transitions
 
 
 def main():
@@ -578,23 +636,30 @@ def main():
         sys.exit(0)
 
     reminders = analyze_prompt(prompt_text)
+    pd = (os.environ.get("ZCODE_PROJECT_DIR")
+          or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
     gov_lines = []
     if os.environ.get("RG_PROMPT_CONTEXT", "").lower() not in ("off", "0", "false"):
         # v1.80（069）治理上下文前置：活跃清单边界+规律召回——防线从拦截点前移到开工前
-        pd = (os.environ.get("ZCODE_PROJECT_DIR")
-              or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
         gov_lines = _active_manifests(pd) + _rule_recall_line(pd, prompt_text)
+    # v2.8.36 批239：常响的提示静音。判定失败照常展示。
+    shown, shown_ids = reminders, None
+    if reminders:
+        try:
+            shown, shown_ids, _transitions = _apply_hint_decay(pd, reminders)
+        except Exception:
+            shown, shown_ids = reminders, None
     parts = []
     if gov_lines:
         parts.append("【regress-guard 治理上下文】\n" + "\n".join(f"  {ln}" for ln in gov_lines))
-    if reminders:
-        parts.append("【regress-guard 需求入口检查】\n" + "\n".join(f"  {r}" for r in reminders))
+    if shown:
+        parts.append("【regress-guard 需求入口检查】\n" + "\n".join(f"  {r}" for r in shown))
     if parts:
         print(json.dumps({"additionalContext": "\n".join(parts)}, ensure_ascii=False))
     # v2.8.35 批238：先输出后记账。记账是增强——取锁超时、没有 .regress、账本
     # 损坏都不许影响上面已经输出的提示（顾问预审：入口是每条输入的必经点）。
     try:
-        _record_hint_signals(prompt_text, reminders, shown=bool(parts))
+        _record_hint_signals(prompt_text, reminders, shown_ids=shown_ids)
     except Exception:
         pass
 

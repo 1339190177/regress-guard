@@ -130,6 +130,14 @@ changes until you `/regress-init`). Once a manifest is active:
   ways), and the entry hook counts, per day, how often each hint fires and is
   shown — counts only, never the prompt text. `history.py signals` and
   `friction` turn that into per-rule fire rates and per-manifest friction.
+- A **decay law** turns those readings into reversible actions: form and
+  hygiene gate rules that have never fired in a project for 180 days may
+  sleep (shadow by default — they still block and are only marked; `on`
+  passes one violation, wakes the rule and tells you), and an entry hint
+  whose lower confidence bound on the short-prompt hit rate passes 50%
+  stops being shown until it falls back — while still being counted. The
+  three noisiest entry hints now only look at the user's own words, so
+  analysis requests and feasibility questions no longer trigger them.
 
 Note on `RG_*` env switches: hooks registered via `launcher.js` run in a
 **sanitized environment** (v1.69) — `RG_*`/`WECOM_*`/`GIT_*` variables set
@@ -198,7 +206,7 @@ MIT. Third-party: none at runtime (stdlib only).
 
 **实况（由 gen_reference.py 生成，勿手改本区）**
 
-- 命令：16 个 · hook 注册：12 个事件条目 · 测试函数：1212 个
+- 命令：16 个 · hook 注册：12 个事件条目 · 测试函数：1239 个
 
 | 命令 | 说明 |
 |---|---|

@@ -1406,6 +1406,68 @@ def test_correction_loop_config_off(project):
                    for e in read_history(project))
 
 
+def test_correction_probe_scoped_and_deduped(project):
+    """批239：探针只看本会话的纠正，且未处置集合没变不重复留痕。
+
+    标本：此前是全项目、每次提交一条——真实项目 T 根 1030 条事件、占提交的
+    61%，子包层每次放行伴随 2.5 条：同一条老纠正被重复记了几百遍，附注每次
+    提交都在响。"""
+    me = {"CLAUDE_SESSION_ID": "sess-me"}
+    _passing_runner(project)
+    _write_manifest(project, _M_FULL + _ACC_OK)
+    # 别的会话欠的纠正：不记到本会话头上
+    _journal_correction(project, "2026-09-24T11:00:00", excerpt="x", session="sess-other")
+    _stage(project, "src/app.js", "x = 6\n")
+    code, err, _ = run_guard("git commit -m 改动（R1）；1/1", project, extra_env=me)
+    assert code == 0, err
+    assert not any(e.get("event") == "correction_unreviewed"
+                   for e in read_history(project))
+
+    def probes():
+        return [e for e in read_history(project)
+                if e.get("event") == "correction_unreviewed"]
+
+    # 本会话欠了一条：第一次留痕、打印附注
+    _journal_correction(project, "2026-09-24T11:12:54", excerpt="y", session="sess-me")
+    _stage(project, "src/app.js", "x = 7\n")
+    code, err, _ = run_guard("git commit -m 改动（R1）；1/1", project, extra_env=me)
+    assert code == 0, err
+    assert len(probes()) == 1 and probes()[0]["n"] == 1
+    assert "纠正未处置" in err
+    # 未处置集合没变：不再留痕、不再打印附注
+    _stage(project, "src/app.js", "x = 8\n")
+    code, err, _ = run_guard("git commit -m 改动（R1）；1/1", project, extra_env=me)
+    assert code == 0, err
+    assert len(probes()) == 1 and "纠正未处置" not in err
+    # 又欠了一条：集合变了，再记一次（条数跟着变）
+    _journal_correction(project, "2026-09-24T11:40:00", excerpt="z", session="sess-me")
+    _stage(project, "src/app.js", "x = 9\n")
+    code, err, _ = run_guard("git commit -m 改动（R1）；1/1", project, extra_env=me)
+    assert code == 0, err
+    assert [p["n"] for p in probes()] == [1, 2]
+    assert probes()[1]["scope"].startswith("session:")
+
+
+def test_correction_probe_dedupe_spots_same_count_new_content(project):
+    """去重键是整个未处置集合的指纹，不是「条数加时间戳」——一条老纠正被处置、
+    同时来了一条新纠正，条数没变但欠的东西变了，必须再记。"""
+    me = {"CLAUDE_SESSION_ID": "sess-me"}
+    _passing_runner(project)
+    _write_manifest(project, _M_FULL + _ACC_OK)
+    _journal_correction(project, "2026-09-24T11:12:54", excerpt="y", session="sess-me")
+    _stage(project, "src/app.js", "x = 6\n")
+    run_guard("git commit -m 改动（R1）；1/1", project, extra_env=me)
+    _journal_correction(project, "2026-09-24T11:13:00", kind="correction_disposition",
+                        how="self", upto="2026-09-24T11:12:54", session="sess-me")
+    _journal_correction(project, "2026-09-24T11:40:00", excerpt="z", session="sess-me")
+    _stage(project, "src/app.js", "x = 7\n")
+    run_guard("git commit -m 改动（R1）；1/1", project, extra_env=me)
+    probes = [e for e in read_history(project)
+              if e.get("event") == "correction_unreviewed"]
+    assert [p["n"] for p in probes] == [1, 1]
+    assert probes[0]["fp"] != probes[1]["fp"]
+
+
 def test_correction_acked_not_recorded(project):
     """处置后（高水位盖过纠正）不再留痕——闭环的清零半边。"""
     _passing_runner(project)

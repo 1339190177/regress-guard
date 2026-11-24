@@ -24,6 +24,7 @@ import re
 import json
 import fnmatch
 import getpass
+import hashlib
 import shutil as _shutil
 import subprocess
 import traceback
@@ -107,6 +108,16 @@ def record(rd, event, manifest_id="", **details):
     details.setdefault("guard_version", _running_version())
     if not details.get("run_id") and _RUN_ID["v"]:
         details.setdefault("run_id", _RUN_ID["v"])
+    # v2.8.36 批239：衰减律的汇合点——36 处拦截全先经这里再 emit_block。休眠的
+    # 规则在 on 模式下改记 commit_warned（没拦就不算拦截），并发一张放行牌给
+    # 紧随其后的 emit_block；shadow 模式只加标记。判定自身任何异常都按不动作处理。
+    if event == "commit_blocked" and details.get("reason"):
+        try:
+            from gate_dormancy import note_block
+            if note_block(rd, str(details["reason"]), details, manifest_id):
+                event = "commit_warned"
+        except Exception:
+            pass
     _history_record(rd, event, manifest_id, **details)
 
 
@@ -283,6 +294,13 @@ def _acceptance_state(manifest_path):
 
 
 def emit_block(msg, reason_key=""):
+    # v2.8.36 批239：休眠放行——这一条规则不拦，返回而不退出，门禁继续往后走
+    try:
+        from gate_dormancy import consume_pass
+        if consume_pass():
+            return
+    except Exception:
+        pass
     if _NOTIFY_STATE["project_dir"] and not os.environ.get("RG_NO_NOTIFY"):
         try:
             from notify import notify as _notify
@@ -705,6 +723,25 @@ def _attribution_score(declared, staged_set):
     return len(scored), len(set(declared))
 
 
+def _last_probe_fingerprint(regress_dir, scope):
+    """上一条同范围的纠正探针留痕的指纹（history 尾部 300 行内）。没有返回空串——
+    首次、或换了一个会话，都算没有。"""
+    try:
+        with open(os.path.join(regress_dir, "history.jsonl"),
+                  encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()[-300:]
+    except OSError:
+        return ""
+    for line in reversed(lines):
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if e.get("event") == "correction_unreviewed" and e.get("scope") == scope:
+            return str(e.get("fp") or "")
+    return ""
+
+
 def main():
     ensure_utf8_stdio()  # 批191：cp936 流垫片（emoji/中文输出根治）
     # ─── 1. 是否 git commit？──────────────────────────
@@ -856,9 +893,29 @@ def main():
             _pending = _pending_corrections(project_dir)
         except Exception:
             _pending = []
-        if _pending:
+        # v2.8.36 批239：只看本会话的纠正（会话号取不到时退回全项目），且未处置
+        # 集合自上次留痕后没变就不再留痕。此前是全项目、每次提交一条：真实项目
+        # T 根 1030 条事件、占提交的 61%，子包层每次放行伴随 2.5 条——同一条老
+        # 纠正被重复记了几百遍，地层被稀释，附注每次提交都在响。全项目的未处置
+        # 仍有 Stop 侧提醒与哨兵在看，提交侧只管「这个会话自己欠的」。
+        try:
+            from session_relay import my_sids as _probe_sids
+            _ids = _probe_sids(regress_dir, payload_sid=payload_sid or None)
+            _ids.discard("")
+        except Exception:
+            _ids = set()
+        if _ids:
+            _pending = [c for c in _pending
+                        if str(c.get("session") or "") in _ids]
+            _scope = "session:" + hashlib.sha1(
+                ",".join(sorted(_ids)).encode("utf-8")).hexdigest()[:8]
+        else:
+            _scope = "project"
+        _fp = hashlib.sha1(",".join(sorted(
+            str(c.get("ts") or "") for c in _pending)).encode("utf-8")).hexdigest()[:12]
+        if _pending and _fp != _last_probe_fingerprint(regress_dir, _scope):
             record(regress_dir, "correction_unreviewed", "",
-                   n=len(_pending),
+                   n=len(_pending), fp=_fp, scope=_scope,
                    newest=str(_pending[-1].get("ts") or ""))
             # 纯附注不走 emit_warn（它会 exit(0) 短路后续检查——record-only
             # 语义要求 held-out/验收/深查照常跑）

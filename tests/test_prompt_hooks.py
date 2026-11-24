@@ -401,3 +401,53 @@ def test_plan_intent_nudge_managed_only(tmp_path, monkeypatch, capsys):
     bare.mkdir()
     _run_prompt(pi, monkeypatch, bare, "帮我设计一个新的缓存方案")
     assert "计划性需求" not in capsys.readouterr().out
+
+
+# ── v2.8.36（批239）：三类提示只看用户自己的话 ─────────────────────────
+
+NOISE_MARKS = ("需求含模糊词", "计划性需求", "检测到变更需求")
+
+
+def _noise_hints(text):
+    return [r for r in prompt_intercept.analyze_prompt(text)
+            if any(mark in r for mark in NOISE_MARKS)]
+
+
+def test_analysis_and_question_prompts_get_no_noise_hints(isolated_tmp, monkeypatch, tmp_path):
+    """标本（2026-11-24 同一会话）：4 条需求 4 次触发「需求含模糊词」，其中 3 次
+    把写总结、做反思、问可行性判成了计划性需求——分析类请求与可行性提问里，
+    「所有」「改进」「升级」不是在下指令。"""
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(tmp_path))
+    (tmp_path / ".regress").mkdir()
+    assert _noise_hints("汇总以上所有讨论内容，形成总结文章。") == []
+    assert _noise_hints("基于以上多次讨论后的内容，与我们插件的真实情况进行反思，"
+                        "该如何做哪些方面的改进，才能更好。") == []
+    assert _noise_hints("再看看以上资料，结合一下，能否给我们插件带来进一步的全面升级？") == []
+    assert _noise_hints("对比一下这两份文档的差异，评估哪个更合理") == []
+    assert _noise_hints("解释一下这段代码为什么这样写，说明可能的原因") == []
+
+
+def test_long_material_uses_own_instruction(isolated_tmp, monkeypatch, tmp_path):
+    """长输入多是「一句话 + 材料」或「材料 + 一句话」：只看头尾，中段的词不算。"""
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(tmp_path))
+    (tmp_path / ".regress").mkdir()
+    safe = "下面是别人发来的材料，我先原样贴在这里，不动它。"
+    noisy = "里面的说法是所有页面都应该统一，可能下次再改。"
+    instruction_first = "请把登录超时改成 30 秒。" + safe * 4 + noisy * 60 + safe * 6
+    rs = _noise_hints(instruction_first)
+    assert len(rs) == 1 and "检测到变更需求" in rs[0], rs
+    # 分析请求 + 材料：三类都不发
+    assert _noise_hints("帮我看一下这个方案是否可行，逐条评估。\n" + noisy * 60) == []
+
+
+def test_real_change_request_still_hinted(isolated_tmp, monkeypatch, tmp_path):
+    """收窄不许伤到真实的改动指令。"""
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(tmp_path))
+    (tmp_path / ".regress").mkdir()
+    rs = _noise_hints("把所有按钮都改成蓝色，可能好看点")
+    assert any("需求含模糊词" in r for r in rs)
+    assert any("检测到变更需求" in r for r in rs)
+    assert any("计划性需求" in r for r in _noise_hints("帮我做一个计划来实现登录功能"))
+    # 分析词与硬改动动词同时出现：改动优先
+    assert any("检测到变更需求" in r for r in _noise_hints("把这个函数改成异步，然后看看效果"))
+    assert any("需求含模糊词" in r for r in _noise_hints("根治，在本会话，完成剩余所有空缺任务"))
