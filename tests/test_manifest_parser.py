@@ -617,3 +617,125 @@ def test_plain_list_item_with_colon_stays_a_string():
         assert d == yaml.safe_load(fm)
     except ImportError:
         pass
+
+
+# ─── v2.8.45（批248）：零依赖路径补遗——回写与流式集合 ──────────────
+# 兜底还负责「写」：门禁给清单盖章、临行转写都经它回写。旧写法给所有字符串加
+# 双引号且不转义——值里带一个双引号就写出非法 YAML（211 份真实清单里 66 份
+# 回写后 PyYAML 读不回去），嵌套映射写成 Python 的 repr。验收标准（顾问预审）：
+# 两种解析器读回的都与原数据等值，不要求与 PyYAML 字节一致。
+
+_FLOW_ANY_KEY = """id: R1
+status: in-progress
+impact_scope: [apps/web, packages/contracts]
+meta: {owner: 平台组, level: 2}
+empty_list: []
+empty_map: {}
+tests_required: [unit, smoke]
+nested:
+  include: []
+  tags: [a, "b, c"]
+"""
+
+
+def test_flow_collections_at_any_key_match_pyyaml():
+    """任意键上的流式列表与流式映射按集合读。此前只有 tests_required 一个键认方括号
+    ——影响面检查把声明的单元读成一个字符串而误拦；嵌套键上的空列表读成字符串。"""
+    import manifest_parser as mp
+    d = mp._parse_fallback(_FLOW_ANY_KEY)
+    assert d["impact_scope"] == ["apps/web", "packages/contracts"]
+    assert d["meta"] == {"owner": "平台组", "level": 2}
+    assert d["empty_list"] == [] and d["empty_map"] == {}
+    assert d["nested"] == {"include": [], "tags": ["a", "b, c"]}
+    try:
+        import yaml
+        assert d == yaml.safe_load(_FLOW_ANY_KEY)
+    except ImportError:
+        pass
+
+
+def test_quoted_flow_looking_string_stays_a_string():
+    """带引号的值内容长得像流式集合，仍是字符串（211 份清单里有 3 处这样写）——
+    读侧认流式集合不能改变现存清单的语义。"""
+    import manifest_parser as mp
+    fm = ('test_results: "{pytest: 351/351 (2026-09-08)}"\n'
+          "note: '[不是列表]'\n"
+          'cmd: "[ -f x ] && echo ok"\n')
+    d = mp._parse_fallback(fm)
+    assert d["test_results"] == "{pytest: 351/351 (2026-09-08)}"
+    assert d["note"] == "[不是列表]" and d["cmd"] == "[ -f x ] && echo ok"
+    try:
+        import yaml
+        assert d == yaml.safe_load(fm)
+    except ImportError:
+        pass
+
+
+_ROUNDTRIP = {"id": "R1", "status": "in-progress", "tier": "M", "count": 3, "flag": False,
+              "nothing": None, "requirement": '把 "x" 改成 y',
+              "scan": {"entry": "门禁 main", "test": "pytest -q"},
+              "approved": {"at": "", "note": ""},
+              "planned_changes": [{"id": "F1", "file": "src/a.py", "tests_required": ["unit"]},
+                                  {"id": "F2", "file": "src/b.py"}],
+              "assumptions": ["一条假设", "带, 逗号", "含: 冒号加空白"],
+              "impact_scope": [], "meta": {}, "rollback": "git revert 即回滚"}
+
+
+def test_dump_roundtrips_through_both_parsers():
+    """兜底回写之后：兜底读回等值；装了 PyYAML 时 PyYAML 读回也等值。
+    旧写法把顶层嵌套映射写成 Python 的 repr，这一项两头都过不去。"""
+    import manifest_parser as mp
+    text = mp._dump_fallback(_ROUNDTRIP)
+    assert mp._parse_fallback(text) == _ROUNDTRIP, text
+    assert "status: in-progress\n" in text, "能裸写的裸写，不再一律加引号"
+    try:
+        import yaml
+        assert yaml.safe_load(text) == _ROUNDTRIP, text
+    except ImportError:
+        pass
+
+
+_TRICKY = ["it's", '他说："好"', "C:\\path\\new", "第一行\n第二行", "a\tb", "''",
+           '既有"双"又有\'单\'', " 结尾空格 ", "#开头", "- 短横开头", "a #b", "1:2:3", "1_0",
+           "yes", "on", "~", "2026-11-24", "2026-11-24T21:35:10", "0x1F", "1e5", ".5", "",
+           "true", "12", "-.inf", "=?UTF-8?B?x?=", "@引用", "`反引号", "%指令"]
+
+
+def test_dump_escapes_quotes_validly():
+    """值里带单引号、双引号、反斜杠、换行与控制字符：写出来是合法 YAML，读回原样。
+    旧写法不转义——带一个双引号就写出非法 YAML。"""
+    import manifest_parser as mp
+    for s in _TRICKY:
+        text = mp._dump_fallback({"k": s})
+        assert mp._parse_fallback(text) == {"k": s}, (s, text)
+    try:
+        import yaml
+        for s in _TRICKY:
+            assert yaml.safe_load(mp._dump_fallback({"k": s})) == {"k": s}, s
+    except ImportError:
+        pass
+
+
+def test_plain_safety_oracle_over_edges():
+    """裸写判定以 PyYAML 为裁判：判定能裸写的，PyYAML 读回是它自己且确实裸写了；
+    边界表含 YAML 1.1 的几个坑（六十进制、下划线数字、yes 与 on、日期）。"""
+    import manifest_parser as mp
+    yaml = pytest.importorskip("yaml")
+    plain = ["R1", "in-progress", "src/a.py", "把 \"x\" 改成 y", "351/351 (2026-09-08)",
+             "回归契约", "e5", "带, 逗号"]
+    for s in plain + _TRICKY:
+        text = mp._dump_fallback({"k": s})
+        assert yaml.safe_load(text) == {"k": s}, (s, text)
+    for s in plain:
+        assert mp._is_plain_safe(s) and mp._dump_fallback({"k": s}) == f"k: {s}\n", s
+    for s in _TRICKY:
+        assert not mp._is_plain_safe(s) or yaml.safe_load(f"k: {s}\n") == {"k": s}, s
+
+
+def test_empty_collections_and_strings_dump_explicitly():
+    """块风格表示不了空列表、空映射、空串——显式写成 []、{}、''（顾问点出的遗漏）。"""
+    import manifest_parser as mp
+    data = {"a": [], "b": {}, "c": "", "items": [{}], "nested": {"x": []}}
+    text = mp._dump_fallback(data)
+    assert text == "a: []\nb: {}\nc: ''\nitems:\n- {}\nnested:\n  x: []\n"
+    assert mp._parse_fallback(text) == data

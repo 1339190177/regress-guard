@@ -42,7 +42,7 @@
 
 - 人类使用手册：[docs/小白指南.md](docs/小白指南.md)——你只需要会说三类话
 - 完整工作流：[docs/WORKFLOW.md](docs/WORKFLOW.md)
-- 健康检查：`bash validate.sh`（应 5/5）· 单元测试：`python3 -m pytest tests/ -q`（应全绿）
+- 健康检查：`bash validate.sh`（应 5/5）· 单元测试：`python3 -m pytest tests/ -q`（应全绿）· 零依赖路径全量：`python3 scripts/zero_dep_check.py`（应全绿）
 
 ## 与 ZCode 原生能力的关系（分层，不重复）
 
@@ -191,7 +191,7 @@ ignored），AI 无投票权——门禁数字不自己给自己打分，比厂�
 
 **实况（由 gen_reference.py 生成，勿手改本区）**
 
-- 命令：16 个 · hook 注册：12 个事件条目 · 测试函数：1337 个
+- 命令：16 个 · hook 注册：12 个事件条目 · 测试函数：1345 个
 
 | 命令 | 说明 |
 |---|---|

@@ -249,8 +249,14 @@ def test_closed_window_ends_at_close_time(tmp_path):
     assert ledger["unused"] == 1 and ledger["open"] == 0
 
 
-def test_status_reports_cold_open_and_reason_rates(tmp_path, capsys):
-    """status：四种状态的计数、冷开比例、有原因比例；生效中的窗口单列。"""
+def test_status_reports_cold_open_and_reason_rates(tmp_path, capsys, monkeypatch):
+    """status：四种状态的计数、冷开比例、有原因比例；生效中的窗口单列。
+
+    冷开率只统计「开窗时知道会话号」的窗口：这里新开的窗口要拿不到会话号才不计入
+    （w1 冷、w2 热 → 50%）。会话号来自环境变量或中继——显式清掉环境里的，不靠运气
+    （批248：别的用例把会话号漏在 worker 里时，这里从 50% 变成 67% 而失败）。"""
+    monkeypatch.delenv("CLAUDE_SESSION_ID", raising=False)
+    monkeypatch.delenv("ZCODE_SESSION_ID", raising=False)
     m = _bypass()
     proj = _project(tmp_path)
     now = datetime.now()

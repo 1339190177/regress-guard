@@ -344,7 +344,10 @@ def _parse_fallback(yaml_text, problems=None):
             else:
                 # 键后须是「冒号加空白」：「- F3 test_x.py:1992 补 encoding」是纯量
                 # 不是键值（批246：此前见到冒号就切）
-                kv = _split_key(item_body)
+                # 整个是带引号的纯量时不切（批248：回写会给含「冒号加空白」的纯量加引号）
+                quoted = (item_body[:1] in "\"'"
+                          and _closing_quote(item_body) == len(item_body) - 1)
+                kv = None if quoted else _split_key(item_body)
                 if kv:
                     flush_item()
                     key = kv[0].strip("\"'")
@@ -525,38 +528,128 @@ def _close_block(out, block):
 
 
 def _dump_fallback(data):
-    """把手写解析的 dict 序列化回 YAML（简单格式）。"""
+    """把手写解析的 dict 序列化回 YAML：块风格，形态对齐 PyYAML 的缺省写法
+    （列表项的短横与键同缩进，映射内缩进两格）。
+
+    批248：旧写法有两处硬伤——所有字符串都加双引号且不转义（值里带一个双引号
+    就写出非法 YAML：211 份真实清单里 66 份回写后 PyYAML 读不回去），嵌套的
+    映射被写成 Python 的 repr。门禁在零依赖机器上给清单盖章走的就是这里。"""
     lines = []
     for key, val in data.items():
-        if isinstance(val, list):
-            if not val:
-                lines.append(f"{key}: []")
-            else:
-                lines.append(f"{key}:")
-                for item in val:
-                    if isinstance(item, dict):
-                        first = True
-                        for k, v in item.items():
-                            if first:
-                                lines.append(f"  - {k}: {_fmt_scalar(v)}")
-                                first = False
-                            else:
-                                lines.append(f"    {k}: {_fmt_scalar(v)}")
-                    else:
-                        lines.append(f"  - {_fmt_scalar(item)}")
-        elif isinstance(val, bool):
-            lines.append(f"{key}: {'true' if val else 'false'}")
-        elif val is None:
-            lines.append(f"{key}: null")
+        _dump_entry(lines, key, val, 0)
+    return "\n".join(lines) + "\n" if lines else ""
+
+
+def _dump_entry(lines, key, val, indent, dash=False, in_item=False):
+    """写一个「键: 值」。indent 是这个键所在的列；dash=True 表示这一行是列表项的
+    第一个键（「- 键: 值」，短横在键的左边两格，后面的兄弟键与它同列）。值是非空的
+    集合时另起一行往下写。空集合显式写——块风格表示不了它们。"""
+    prefix = " " * (indent - 2 if dash else indent) + ("- " if dash else "")
+    ktext = _fmt_scalar(key)
+    if in_item and isinstance(val, (dict, list)):
+        # 列表项里的键下再挂集合：写行内形态。读的一侧不认「列表项里的键下再
+        # 挂块列表」这种缩进变体，行内形态它认——回写必须自己读得回来
+        inner = (", ".join(f"{_fmt_scalar(k)}: {_fmt_scalar(v)}" for k, v in val.items())
+                 if isinstance(val, dict) else ", ".join(_fmt_scalar(x) for x in val))
+        brace = "{}" if isinstance(val, dict) else "[]"
+        lines.append(f"{prefix}{ktext}: {brace[0]}{inner}{brace[1]}")
+    elif isinstance(val, dict) and val:
+        lines.append(f"{prefix}{ktext}:")
+        for kk, vv in val.items():
+            _dump_entry(lines, kk, vv, indent + 2)
+    elif isinstance(val, list) and val:
+        lines.append(f"{prefix}{ktext}:")
+        _dump_items(lines, val, indent)
+    elif isinstance(val, dict):
+        lines.append(f"{prefix}{ktext}: {{}}")
+    elif isinstance(val, list):
+        lines.append(f"{prefix}{ktext}: []")
+    else:
+        lines.append(f"{prefix}{ktext}: {_fmt_scalar(val)}")
+
+
+def _dump_items(lines, items, indent):
+    """列表项：纯量「- 值」；映射「- 首键: 值」加缩进两格的其余键。"""
+    pad = " " * indent
+    for item in items:
+        if isinstance(item, dict) and item:
+            for n, (kk, vv) in enumerate(item.items()):
+                _dump_entry(lines, kk, vv, indent + 2, dash=(n == 0), in_item=True)
+        elif isinstance(item, list) and item:
+            lines.append(f"{pad}-")
+            _dump_items(lines, item, indent + 2)
         else:
-            lines.append(f"{key}: {_fmt_scalar(val)}")
-    return "\n".join(lines) + "\n"
+            lines.append(f"{pad}- {_fmt_scalar(item)}")
+
+
+# 不能作为裸标量首字符的指示符。短横、问号、冒号后面紧跟非空白时 YAML 允许裸写，
+# 这里一律加引号——多一对引号只影响 diff，读成另一种结构才是错
+_INDICATOR_FIRST = "-?:,[]{}#&*!|>'\"%@`"
+_YAML_WORDS = ("true", "false", "null", "~", "yes", "no", "on", "off")
+_SEXAGESIMAL = re.compile(r"^[-+]?[0-9][0-9_]*(:[0-5]?[0-9])+$")
+_DATE_LIKE = re.compile(r"^\d{4}-\d{1,2}-\d{1,2}([Tt ]\d{1,2}:\d{2}:\d{2}(\.\d*)?"
+                        r"([ ]*(Z|[-+]\d{1,2}(:\d{2})?))?)?$")
+
+
+def _looks_numeric(s):
+    """PyYAML 会把它读成数字的写法：十进制与 0x、0b、0o、带下划线、科学记数、
+    inf 与 nan、YAML 1.1 的六十进制（「1:2:3」）。"""
+    if _SEXAGESIMAL.match(s):
+        return True
+    try:
+        int(s, 0)
+        return True
+    except ValueError:
+        pass
+    try:
+        float(s)
+        return True
+    except ValueError:
+        return False
+
+
+def _is_plain_safe(s):
+    """这个字符串不带引号写出去、读回来还是它自己吗。拿不准一律 False
+    （顾问预审）：判定以 PyYAML 为裁判，见 test_plain_safety_oracle_over_edges。"""
+    if not s or s != s.strip():
+        return False
+    if s[0] in _INDICATOR_FIRST or s[-1] in ":,[]{}":
+        return False
+    if ": " in s or " #" in s:
+        return False
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in s):
+        return False
+    return not (s.lower() in _YAML_WORDS or _looks_numeric(s) or _DATE_LIKE.match(s))
 
 
 def _fmt_scalar(val):
-    if isinstance(val, str):
-        return val if val.isdigit() or val in ("true", "false") else f'"{val}"'
-    return str(val)
+    """一个标量的 YAML 写法：能安全裸写的裸写；否则单引号（里面的 ' 写成 ''）；
+    含控制字符时双引号转义（读的一侧 _unescape_double 对称）。"""
+    if val is None:
+        return "null"
+    if val is True:
+        return "true"
+    if val is False:
+        return "false"
+    if not isinstance(val, str):
+        return str(val)
+    if _is_plain_safe(val):
+        return val
+    if all(ch.isprintable() for ch in val):
+        return "'" + val.replace("'", "''") + "'"
+    out = []
+    for ch in val:
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch in "\n\t\r":
+            out.append({"\n": "\\n", "\t": "\\t", "\r": "\\r"}[ch])
+        elif ord(ch) < 32 or ord(ch) == 127:
+            out.append("\\x%02x" % ord(ch))
+        else:
+            out.append(ch)
+    return '"' + "".join(out) + '"'
 
 
 def _strip_comment(val):
@@ -567,7 +660,7 @@ def _strip_comment(val):
     if val.startswith("#"):
         return ""  # "key: # 注释"→YAML 空值（值首 # 即注释）
     if val[:1] in ("'", '"'):
-        end = val.find(val[0], 1)
+        end = _closing_quote(val)
         if end == -1:
             return val
         rest = val[end + 1:]
@@ -578,6 +671,10 @@ def _strip_comment(val):
 
 def _parse_scalar(val):
     val = _strip_comment(val)
+    if val[:1] in "[{":
+        # 流式集合（批248：此前只有 tests_required 一个键认方括号——影响面检查
+        # 把声明的单元读成一个字符串而误拦，嵌套键上的空列表读成 "[]"）
+        return _parse_flow(val)
     if val.lower() == "true":
         return True
     if val.lower() == "false":
@@ -598,8 +695,42 @@ def _unquote(val):
     「it's」变成「it」。"""
     if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
         inner = val[1:-1]
-        return inner.replace("''", "'") if val[0] == "'" else inner
+        return inner.replace("''", "'") if val[0] == "'" else _unescape_double(inner)
     return val
+
+
+_DOUBLE_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", '"': '"', "\\": "\\", "0": "\0",
+                   "a": "\a", "b": "\b", "f": "\f", "v": "\v", "e": "\x1b", "/": "/",
+                   "N": "\x85", "_": "\xa0", "L": "\u2028", "P": "\u2029", " ": " "}
+
+
+def _unescape_double(inner):
+    """双引号串里的反斜杠转义（与 _fmt_scalar 的写法对称）。"""
+    def one(m):
+        e = m.group(1)
+        if e in _DOUBLE_ESCAPES:
+            return _DOUBLE_ESCAPES[e]
+        if e[0] in "xuU":
+            return chr(int(e[1:], 16))
+        return e
+    return re.sub(r"\\(x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|.)", one, inner)
+
+
+def _closing_quote(val):
+    """带引号的值的收尾引号位置；没闭合返回 -1。双引号里的反斜杠转义不算收尾，
+    单引号里的 '' 是转义的一个引号（批248）。"""
+    q, i = val[0], 1
+    while i < len(val):
+        if q == '"' and val[i] == "\\":
+            i += 2
+            continue
+        if val[i] == q:
+            if q == "'" and val[i + 1:i + 2] == "'":
+                i += 2
+                continue
+            return i
+        i += 1
+    return -1
 
 
 def _split_flow(body):
@@ -631,6 +762,14 @@ def _parse_flow_map(body):
         if sep and key.strip():
             out[key.strip().strip("\"'")] = _parse_scalar(val.strip())
     return out
+
+
+def _parse_flow(val):
+    """流式集合「[a, b]」→ 列表、「{k: v}」→ 映射。"""
+    if val[0] != "[":
+        return _parse_flow_map(val)
+    body = val[1:-1] if val.endswith("]") else val[1:]
+    return [_parse_scalar(p) for p in _split_flow(body) if p]
 
 
 def _parse_list(val):

@@ -257,6 +257,8 @@ gate-pass end to end.
 
 `bash validate.sh` (expect 5/5) · `python3 -m pytest tests/ -q` (expect green)
 · post-install smoke check runs automatically with `install.sh`
+· `python3 scripts/zero_dep_check.py` (the path taken where PyYAML is not
+  installed; expect green)
 
 ## License
 
@@ -266,7 +268,7 @@ MIT. Third-party: none at runtime (stdlib only).
 
 **实况（由 gen_reference.py 生成，勿手改本区）**
 
-- 命令：16 个 · hook 注册：12 个事件条目 · 测试函数：1337 个
+- 命令：16 个 · hook 注册：12 个事件条目 · 测试函数：1345 个
 
 | 命令 | 说明 |
 |---|---|

@@ -2,9 +2,28 @@
 import os
 import sys
 
+import pytest
+
 LIB = os.path.join(os.path.dirname(__file__), "..", "hooks", "scripts", "lib")
 sys.path.insert(0, LIB)
 from host_env import absorb_session, canonicalize_tool_names  # noqa: E402
+
+_SESSION_KEYS = ("CLAUDE_SESSION_ID", "ZCODE_SESSION_ID")
+
+
+@pytest.fixture(autouse=True)
+def _restore_session_env():
+    """被测函数直接往进程环境里写会话号。monkeypatch.delenv 对本来不存在的键不留
+    还原记录，测完会话号就漏在 worker 里——排在后面的用例都带着它。批248 实锤：
+    test_bypass 的冷开率用例假定拿不到会话号，漏过去就从 50% 变成 67% 而失败，
+    是否撞上取决于 xdist 把哪些文件分到同一个 worker。这里每条用例后原样还原。"""
+    before = {k: os.environ.get(k) for k in _SESSION_KEYS}
+    yield
+    for k, v in before.items():
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
 
 
 def test_canonicalize_dsh_tool_names():
