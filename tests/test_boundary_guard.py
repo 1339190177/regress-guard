@@ -747,3 +747,131 @@ def test_powershell_full_verb_coverage(tmp_path):
     ]:
         t = bg.extract_write_targets(cmd, str(tmp_path))
         assert any(expect in p for p in t), f"'{cmd}' → {t}（应为 {expect}）"
+
+
+# ─── 批233（评审 P1-8）：多层 .regress 根并集——v1.93 在途补丁补测试落地 ──
+#
+# 病根：find_project_dir 停在最近的 .regress 根。会话锚在子层（子包 / worktree）
+# 时父层清单与禁改区整体失明（通途双层布局：主仓根 + 子包各一份 .regress）。
+
+def make_two_layer(tmp_path):
+    """父层 outer/ 有 .regress（初始无清单），子层 outer/pkg/ 另有 .regress。"""
+    outer = tmp_path / "outer"
+    pkg = outer / "pkg"
+    (outer / ".regress" / "manifests").mkdir(parents=True)
+    (pkg / ".regress" / "manifests").mkdir(parents=True)
+    for d in ("pkg/src/auth", "pkg/src/other", "pkg/src/third", "src/auth", "src/other"):
+        (outer / d).mkdir(parents=True)
+    return outer, pkg
+
+
+def _write_layer_manifest(root, mid, files, status="in-progress", session=""):
+    lines = "\n".join(f'  - {{id: F{i + 1}, file: "{f}"}}' for i, f in enumerate(files))
+    sess = f"session: {session}\n" if session else ""
+    (root / ".regress" / "manifests" / f"{mid}.md").write_text(
+        f"---\nid: {mid}\nrequirement: \"t\"\n{sess}status: {status}\n"
+        f"planned_changes:\n{lines}\n---\nbody\n", encoding="utf-8")
+
+
+def test_multilayer_child_anchor_sees_parent_manifest(tmp_path):
+    """锚在子层：父层清单边界内的文件放行、边界外的拦（补丁前父层清单整体失明）。"""
+    outer, pkg = make_two_layer(tmp_path)
+    _write_layer_manifest(outer, "P1", ["pkg/src/auth/login.ts"])
+    assert run_guard(pkg, pkg / "src/auth/login.ts").returncode == 0
+    r = run_guard(pkg, pkg / "src/other/x.ts")
+    assert r.returncode == 2 and "开发边界" in r.stderr and "P1" in r.stderr
+
+
+def test_multilayer_bash_write_target_sees_parent_manifest(tmp_path):
+    """Bash 写目标走同一套并集判定（子层锚点下的相对目标）。"""
+    outer, pkg = make_two_layer(tmp_path)
+    _write_layer_manifest(outer, "P1", ["pkg/src/auth/login.ts"])
+    env = {**os.environ}
+    env.pop("ZCODE_PROJECT_DIR", None)
+    env["CLAUDE_PROJECT_DIR"] = str(pkg)
+    for cmd, expect in (("echo x > src/auth/login.ts", 0),
+                        ("echo x > src/other/x.ts", 2)):
+        r = subprocess.run(
+            [sys.executable, GUARD],
+            input=json.dumps({"tool_name": "Bash", "tool_input": {"command": cmd}}),
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            env=env, timeout=10)
+        assert r.returncode == expect, f"{cmd} → {r.returncode}: {r.stderr[-200:]}"
+
+
+def test_multilayer_both_layers_union(tmp_path):
+    """父层与子层各一份活跃清单：边界取并集，都不在边界内的文件被拦。"""
+    outer, pkg = make_two_layer(tmp_path)
+    _write_layer_manifest(outer, "P1", ["pkg/src/auth/login.ts"])
+    _write_layer_manifest(pkg, "C1", ["src/other/x.ts"])
+    assert run_guard(pkg, pkg / "src/auth/login.ts").returncode == 0
+    assert run_guard(pkg, pkg / "src/other/x.ts").returncode == 0
+    assert run_guard(pkg, pkg / "src/third/y.ts").returncode == 2
+
+
+def test_multilayer_parent_foreign_manifest_blocks(tmp_path):
+    """父层的他会话清单（租约未过期）同样触发跨会话编辑守卫。"""
+    outer, pkg = make_two_layer(tmp_path)
+    _write_layer_manifest(outer, "P1", ["pkg/src/auth/login.ts"],
+                          session="sess-foreign-0001")
+    r = run_guard(pkg, pkg / "src/auth/login.ts",
+                  extra_env={"CLAUDE_SESSION_ID": "sess-mine-00002"})
+    assert r.returncode == 2 and "跨会话" in r.stderr, r.stderr
+
+
+def test_multilayer_bypass_at_either_layer(tmp_path):
+    """bypass 任一层生效即赦：父层赦免救得回子层的待批准清单，反之亦然。"""
+    from datetime import datetime, timedelta
+    until = (datetime.now() + timedelta(minutes=10)).isoformat()
+    outer, pkg = make_two_layer(tmp_path)
+    _write_layer_manifest(pkg, "C1", ["src/auth/login.ts"], status="planning")
+    _set_config(outer, {"bypass_until": until})
+    assert run_guard(pkg, pkg / "src/auth/login.ts").returncode == 0, "父层 bypass 未赦免"
+    _set_config(outer, {})
+    assert run_guard(pkg, pkg / "src/auth/login.ts").returncode == 2, "撤掉 bypass 须恢复拦截"
+    _write_layer_manifest(outer, "P1", ["pkg/src/auth/login.ts"], status="planning")
+    _set_config(pkg, {"bypass_until": until})
+    assert run_guard(pkg, pkg / "src/auth/login.ts").returncode == 0, "子层 bypass 未赦免"
+
+
+def test_multilayer_bypass_rescues_fail_closed(tmp_path):
+    """崩溃兜底路径与主路径同律：载荷畸形时父层的 bypass 也救得回来
+    （否则「守卫坏了」会变成连 bypass 都救不回的死锁）。"""
+    from datetime import datetime, timedelta
+    outer, pkg = make_two_layer(tmp_path)
+    _set_config(outer, {"bypass_until": (datetime.now() + timedelta(minutes=10)).isoformat()})
+    env = {**os.environ}
+    env.pop("ZCODE_PROJECT_DIR", None)
+    env["CLAUDE_PROJECT_DIR"] = str(pkg)
+    r = subprocess.run([sys.executable, GUARD], input="not json",
+                       capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", env=env, timeout=10)
+    assert r.returncode == 0, r.stderr[-300:]
+
+
+def test_multilayer_forbidden_union(tmp_path):
+    """父层声明的禁改区管到子层内的文件（禁改区与任务边界无关）。"""
+    outer, pkg = make_two_layer(tmp_path)
+    _set_config(outer, {"boundary": {"forbidden": ["pkg/legacy/**"]}})
+    assert run_guard(pkg, pkg / "legacy/old.ts").returncode == 2
+
+
+def test_multilayer_standing_include_union(tmp_path):
+    """父层 config 的常设白名单对子层内文件同样生效。"""
+    outer, pkg = make_two_layer(tmp_path)
+    _write_layer_manifest(outer, "P1", ["pkg/src/auth/login.ts"])
+    _set_config(outer, {"boundary": {"include": ["pkg/src/other/**"]}})
+    assert run_guard(pkg, pkg / "src/other/x.ts").returncode == 0
+    assert run_guard(pkg, pkg / "src/third/y.ts").returncode == 2
+
+
+def test_multilayer_sibling_root_not_unioned(tmp_path):
+    """并集只沿祖先链：同级目录的 .regress（不是祖先）不并入——否则任何
+    一份邻近的清单都能把边界撑宽。"""
+    outer, _pkg = make_two_layer(tmp_path)
+    sibling = tmp_path / "sibling"
+    (sibling / ".regress" / "manifests").mkdir(parents=True)
+    _write_layer_manifest(outer, "P1", ["src/auth/login.ts"])
+    _write_layer_manifest(sibling, "S1", ["src/other/x.ts"])
+    assert run_guard(outer, outer / "src/auth/login.ts").returncode == 0
+    assert run_guard(outer, outer / "src/other/x.ts").returncode == 2

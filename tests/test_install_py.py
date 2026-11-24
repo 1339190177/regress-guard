@@ -6,8 +6,11 @@ REGRESS_ZCODE_HOME 覆写（124 先例），不碰真机。
 """
 import json
 import os
+import shutil
 import subprocess
 import sys
+
+import pytest
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 INSTALL = os.path.join(ROOT, "install.py")
@@ -138,3 +141,152 @@ def test_install_registers_dispatch_guard(tmp_path):
     assert "agent_dispatch_guard.py" not in _json.dumps(
         _events(zh)["Stop"]), "派发守卫只挂 PreToolUse"
     (zh / "regress-guard-hooks" / "agent_dispatch_guard.py").read_text(encoding="utf-8")
+
+
+# ─── 批233（评审 P1-8）：装机来源追踪——脏源码树不进运行副本 ──
+
+def _git(root, *args):
+    subprocess.run(["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@t",
+                    "-c", "commit.gpgsign=false", *args],
+                   check=True, capture_output=True, timeout=30)
+
+
+def _plugin_copy(tmp_path):
+    """把装机面连同 install.py 复制成独立 git 仓——用例不依赖本仓工作树当时干不干净
+    （门禁跑测试时暂存区里正躺着自己的改动）。"""
+    plug = tmp_path / "plug"
+    for name in ("commands", "hooks", "templates"):
+        shutil.copytree(os.path.join(ROOT, name), plug / name,
+                        ignore=shutil.ignore_patterns("__pycache__"))
+    for rel in ("install.py", "install.sh", ".zcode-plugin/plugin.json",
+                "scripts/heldout_gate.py", "scripts/check_docs.py",
+                "scripts/post_install_check.py", "docs/小白指南.md", "docs/WORKFLOW.md"):
+        dst = plug / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(os.path.join(ROOT, rel), dst)
+    _git(plug, "init", "-q")
+    _git(plug, "add", "-A")
+    _git(plug, "commit", "-q", "-m", "init")
+    return plug
+
+
+def _install_module(monkeypatch, plug, home, sandbox):
+    """把 install.py 当模块加载并把全部落点改到 tmp——真机路径（无沙箱变量）也只写 tmp。"""
+    import importlib.util as ilu
+    spec = ilu.spec_from_file_location("rg_install_under_test",
+                                        os.path.join(str(plug), "install.py"))
+    m = ilu.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    zh = home / ".zcode"
+    (zh / "cli").mkdir(parents=True, exist_ok=True)
+    for name, val in (("PLUGIN_ROOT", str(plug)), ("ZCODE_HOME", str(zh)),
+                      ("COMMANDS_DIR", str(zh / "commands")),
+                      ("HOOK_HOME", str(zh / "regress-guard-hooks")),
+                      ("CONFIG_FILE", str(zh / "cli" / "config.json")),
+                      ("AGENTS_FILE", str(zh / "AGENTS.md"))):
+        monkeypatch.setattr(m, name, val)
+    if sandbox:
+        monkeypatch.setenv("REGRESS_ZCODE_HOME", "sandbox")
+    else:
+        monkeypatch.delenv("REGRESS_ZCODE_HOME", raising=False)
+    return m, zh
+
+
+def _stamp(zh):
+    return (zh / "regress-guard-hooks" / ".source").read_text(encoding="utf-8")
+
+
+def test_real_install_refuses_dirty_source(tmp_path, monkeypatch, capsys):
+    """批233（评审 P1-8）：真机装机遇装机面不干净 → 退出 1。拒装必须发生在任何写
+    之前——不只看退出码，断言目标目录里连 commands 都没出现。"""
+    plug = _plugin_copy(tmp_path)
+    (plug / "hooks/scripts/lib/journal.py").write_text("dirty = True\n", encoding="utf-8")
+    m, zh = _install_module(monkeypatch, plug, tmp_path / "home", sandbox=False)
+    monkeypatch.setattr(sys, "argv", ["install.py"])
+    with pytest.raises(SystemExit) as e:
+        m.main()
+    assert e.value.code == 1
+    out = capsys.readouterr().out
+    assert "未安装" in out and "hooks/scripts/lib/journal.py" in out
+    assert "--allow-dirty" in out, "拒装必须给出路"
+    assert not (zh / "commands").exists() and not (zh / "regress-guard-hooks").exists()
+
+
+def test_allow_dirty_installs_and_stamps(tmp_path, monkeypatch):
+    """真机装机 + --allow-dirty → 放行，脏文件落进 .source 戳留痕。"""
+    plug = _plugin_copy(tmp_path)
+    (plug / "hooks/scripts/lib/journal.py").write_text("dirty = True\n", encoding="utf-8")
+    m, zh = _install_module(monkeypatch, plug, tmp_path / "home", sandbox=False)
+    monkeypatch.setattr(sys, "argv", ["install.py", "--allow-dirty"])
+    m.main()
+    head = subprocess.run(["git", "-C", str(plug), "rev-parse", "--short", "HEAD"],
+                          capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", timeout=10).stdout.strip()
+    stamp = _stamp(zh)
+    assert f"source_commit={head}\n" in stamp, "戳须对得回源码树的提交"
+    assert "source_dirty=1\n" in stamp
+    assert "source_dirty_files=hooks/scripts/lib/journal.py\n" in stamp
+
+
+def test_sandbox_install_dirty_source_proceeds(tmp_path, monkeypatch):
+    """沙箱装机（设了 REGRESS_ZCODE_HOME）不拦只落戳——开发期的狗粮本就跑在
+    未提交的工作树上，拦了等于拦自己开发。"""
+    plug = _plugin_copy(tmp_path)
+    (plug / "hooks/scripts/lib/journal.py").write_text("dirty = True\n", encoding="utf-8")
+    m, zh = _install_module(monkeypatch, plug, tmp_path / "home", sandbox=True)
+    monkeypatch.setattr(sys, "argv", ["install.py"])
+    m.main()
+    assert "source_dirty=1\n" in _stamp(zh)
+
+
+def test_clean_source_installs_with_clean_stamp(tmp_path, monkeypatch):
+    """对照：提交之后源码树干净 → 无参数照常安装，戳记 source_dirty=0。"""
+    plug = _plugin_copy(tmp_path)
+    (plug / "hooks/scripts/lib/journal.py").write_text("dirty = True\n", encoding="utf-8")
+    _git(plug, "commit", "-q", "-am", "x")
+    m, zh = _install_module(monkeypatch, plug, tmp_path / "home", sandbox=False)
+    monkeypatch.setattr(sys, "argv", ["install.py"])
+    m.main()
+    stamp = _stamp(zh)
+    assert "source_dirty=0\n" in stamp and "source_dirty_files" not in stamp
+
+
+def test_dirty_outside_installed_surface_does_not_block(tmp_path, monkeypatch):
+    """README 不进运行副本——它脏不脏与装机无关，不构成拒装理由。"""
+    plug = _plugin_copy(tmp_path)
+    (plug / "README.md").write_text("edited\n", encoding="utf-8")
+    m, zh = _install_module(monkeypatch, plug, tmp_path / "home", sandbox=False)
+    monkeypatch.setattr(sys, "argv", ["install.py"])
+    m.main()
+    assert "source_dirty=0\n" in _stamp(zh)
+
+
+@pytest.mark.parametrize("flag", ["-h", "--help"])
+def test_help_does_not_install(tmp_path, monkeypatch, capsys, flag):
+    """此前 install.py 不读参数：install.sh --help 会原样透传并直接跑一次完整安装
+    ——查个用法就把运行副本覆盖了。"""
+    m, zh = _install_module(monkeypatch, ROOT, tmp_path / "home", sandbox=False)
+    monkeypatch.setattr(sys, "argv", ["install.py", flag])
+    m.main()
+    assert "--allow-dirty" in capsys.readouterr().out
+    assert not (zh / "commands").exists() and not (zh / "regress-guard-hooks").exists()
+
+
+def test_unknown_argument_exits_before_copy(tmp_path, monkeypatch):
+    """未知参数报错退出（此前静默忽略）——拼错的 --allow-drty 不许被当成普通安装。"""
+    plug = _plugin_copy(tmp_path)
+    m, zh = _install_module(monkeypatch, plug, tmp_path / "home", sandbox=False)
+    monkeypatch.setattr(sys, "argv", ["install.py", "--allow-drty"])
+    with pytest.raises(SystemExit) as e:
+        m.main()
+    assert e.value.code == 2
+    assert not (zh / "commands").exists()
+
+
+def test_install_stamp_has_provenance_lines(tmp_path):
+    """装机写出的 .source 带来源行（提交号 + 脏文件数）——已装副本能对回源码树。"""
+    zh = _sandbox(tmp_path)
+    _install(zh)
+    stamp = (zh / "regress-guard-hooks" / ".source").read_text(encoding="utf-8")
+    assert "source_commit=" in stamp and "source_dirty=" in stamp
+    assert "installed_at=" in stamp, "既有时间戳行不得丢"

@@ -142,6 +142,22 @@ def test_planning_manifest_flagged(tmp_path):
     assert "绕过" in text and "本任务若需要写文件，停" in text
 
 
+def test_dispatch_lists_parent_layer_boundary(tmp_path):
+    """批233：会话锚在子层时，纪律头列出父层清单的边界——边界守卫按多层
+    并集拦（v1.93），纪律头若只报最近一层，子代理会被告知一个比实际窄的边界。"""
+    outer = tmp_path / "outer"
+    pkg = outer / "pkg"
+    (outer / ".regress" / "manifests").mkdir(parents=True)
+    (pkg / ".regress").mkdir(parents=True)
+    (pkg / ".regress" / "config.json").write_text("{}", encoding="utf-8")
+    (outer / ".regress" / "manifests" / "P1.md").write_text(
+        "---\n" + _R1.replace("src/", "pkg/src/") + "---\n# 正文\n", encoding="utf-8")
+    _, out, err = _run(pkg, _payload())
+    assert err == ""
+    text = _prompt(out)
+    assert "R1（in-progress，本会话）" in text and "pkg/src/app.py" in text
+
+
 def test_prompt_is_capped(tmp_path):
     """文件列表很长时头部封顶——挤占子代理上下文、稀释任务。"""
     files = "\n".join(f'  - {{id: F{i}, file: "src/mod{i}/file.py"}}' for i in range(40))

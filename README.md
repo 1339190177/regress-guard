@@ -62,7 +62,14 @@ available via the personal-source track below in the meantime.)
 **Dev track**: clone this repo (`git clone
 https://github.com/1339190177/regress-guard.git`), then
 `python3 install.py` (Windows: `python install.py`; POSIX may also `bash install.sh`)
-(or tell the AI `/regress-install`). Use one track at a time.
+(or tell the AI `/regress-install`). Use one track at a time. Hooks are re-read
+from disk on every call, so whatever gets installed is what every session runs
+immediately — for that reason the installer **refuses to install from a source
+tree whose installed surface has uncommitted changes** and lists them: commit
+first (the commit gate runs the tests), or pass `--allow-dirty` to accept it
+explicitly. `.source` records the source commit and any dirty files, and the
+SessionStart self-heal does not auto-upgrade from a dirty tree either.
+`python install.py --help` prints usage without installing.
 
 Requirements: ZCode client + Python 3.10+ (the installer checks and refuses
 early with an upgrade path — no obscure heredoc crashes). Runtime has
@@ -169,7 +176,7 @@ MIT. Third-party: none at runtime (stdlib only).
 
 **实况（由 gen_reference.py 生成，勿手改本区）**
 
-- 命令：16 个 · hook 注册：12 个事件条目 · 测试函数：1115 个
+- 命令：16 个 · hook 注册：12 个事件条目 · 测试函数：1144 个
 
 | 命令 | 说明 |
 |---|---|

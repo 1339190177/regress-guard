@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """regress-guard 一键安装器（批191 Python 化：Windows 10+ 原生可用）。
 
-用法：python install.py   （POSIX 也可 bash install.sh——薄委托本脚本）
+用法：python install.py [--allow-dirty]   （POSIX 也可 bash install.sh——薄委托本脚本）
 
 做的事：
   1. 把所有命令复制到 ~/.zcode/commands/（v1.95.1 起不再装 skill）
@@ -12,6 +12,12 @@
 
 幂等：重复运行不会重复添加，只会更新。
 REGRESS_ZCODE_HOME 可覆写目标根（沙箱测试）。
+
+装机来源（批233，评审 P1-8）：实时钩子每次从磁盘重新执行，装进去的就是全机
+正在跑的。源码树的装机面（hooks / lib / templates / commands / 文档两件 /
+plugin.json）含未提交改动时，真机装机直接拒装——先提交（门禁会跑测试）再装。
+确知自己在装什么用 --allow-dirty 显式承担，脏文件落进 .source 戳留痕。沙箱
+装机（设了 REGRESS_ZCODE_HOME）不拦只落戳：开发期的狗粮本就跑在未提交的工作树上。
 """
 import json
 import os
@@ -27,6 +33,11 @@ COMMANDS_DIR = os.path.join(ZCODE_HOME, "commands")
 HOOK_HOME = os.path.join(ZCODE_HOME, "regress-guard-hooks")
 CONFIG_FILE = os.path.join(ZCODE_HOME, "cli", "config.json")
 AGENTS_FILE = os.path.join(ZCODE_HOME, "AGENTS.md")
+
+_LIB_SRC = os.path.join(PLUGIN_ROOT, "hooks", "scripts", "lib")
+if _LIB_SRC not in sys.path:
+    sys.path.insert(0, _LIB_SRC)
+from provenance import UNKNOWN, source_provenance  # noqa: E402  装机来源追踪
 
 # 摊平拷贝的入口脚本（源 hooks/scripts/ → HOOK_HOME 根）。
 # 与 hooks.json 的 launcher 参数一一对应（契约：test_install_copies_every_hook_script）。
@@ -70,6 +81,21 @@ def warn(msg: str) -> None:
 
 def error(msg: str) -> None:
     print("❌ " + msg)
+
+
+def _parse_args(argv):
+    """返回 allow_dirty。此前 install.py 不读参数：install.sh --help 会原样
+    透传并直接跑一次完整安装——查个用法就把运行副本覆盖了。"""
+    allow_dirty = False
+    for arg in argv[1:]:
+        if arg in ("-h", "--help"):
+            return None
+        if arg == "--allow-dirty":
+            allow_dirty = True
+        else:
+            error(f"未知参数：{arg}（可用：--allow-dirty）")
+            sys.exit(2)
+    return allow_dirty
 
 
 def preflight() -> None:
@@ -437,7 +463,9 @@ def copy_docs() -> None:
             shutil.copy2(src, os.path.join(docs_dst, name))
 
 
-def write_source_stamp() -> str:
+def write_source_stamp(prov: dict) -> str:
+    """.source 戳：版本之外记来源（批233）——已装副本能对回源码树的哪个提交、
+    装的时候上面有没有未提交改动。"""
     version = "unknown"
     try:
         with open(os.path.join(PLUGIN_ROOT, ".zcode-plugin", "plugin.json"),
@@ -445,10 +473,15 @@ def write_source_stamp() -> str:
             version = json.load(f).get("version", "unknown")
     except Exception:
         pass
+    dirty = prov.get("dirty") or []
     with open(os.path.join(HOOK_HOME, ".source"), "w", encoding="utf-8") as f:
         f.write(f"source_path={PLUGIN_ROOT}\n"
                 f"source_version={version}\n"
-                f"installed_at={datetime.now().isoformat()}\n")
+                f"installed_at={datetime.now().isoformat()}\n"
+                f"source_commit={prov.get('commit') or UNKNOWN}\n"
+                f"source_dirty={len(dirty)}\n")
+        if dirty:
+            f.write("source_dirty_files=" + ", ".join(dirty[:8]) + "\n")
     info(f"版本标记: v{version}（源: {PLUGIN_ROOT}）")
     return version
 
@@ -473,6 +506,10 @@ def post_check() -> None:
 
 
 def main() -> None:
+    allow_dirty = _parse_args(sys.argv)
+    if allow_dirty is None:
+        print(__doc__.strip())
+        return
     print("════════════════════════════════════════════")
     print("  regress-guard 一键安装")
     print("════════════════════════════════════════════")
@@ -481,11 +518,33 @@ def main() -> None:
     print(f"插件源: {PLUGIN_ROOT}")
     print(f"目标:   {ZCODE_HOME}")
     print()
+
+    # 装机来源检查须在任何写之前（批233，评审 P1-8）
+    prov = source_provenance(PLUGIN_ROOT)
+    sandbox = bool(os.environ.get("REGRESS_ZCODE_HOME"))
+    if prov["dirty"] and not sandbox and not allow_dirty:
+        error("源码树的装机面含未提交改动，未安装（运行副本一个文件都没动）：")
+        for path in prov["dirty"][:12]:
+            print(f"   · {path}")
+        if len(prov["dirty"]) > 12:
+            print(f"   … 共 {len(prov['dirty'])} 个")
+        print()
+        print("实时钩子每次从磁盘重新执行——装进去的就是全机会话立刻在跑的代码，")
+        print("而未提交的改动没有过提交门禁的测试。")
+        print("  · 先提交（门禁会跑测试）再重跑本脚本")
+        print("  · 确知自己在装什么：python install.py --allow-dirty（脏文件落进 .source 戳）")
+        sys.exit(1)
+    if prov["dirty"]:
+        warn(f"装机面含 {len(prov['dirty'])} 个未提交改动"
+             + ("（--allow-dirty）" if not sandbox else "（沙箱装机，不拦）"))
+    print(f"来源：提交 {prov['commit']}，装机面"
+          + ("干净" if not prov["dirty"] else f"含 {len(prov['dirty'])} 个未提交改动"))
+
     copy_files()
     register_hooks()
     inject_agents()
     copy_docs()
-    write_source_stamp()
+    write_source_stamp(prov)
     post_check()
     print()
     print("════════════════════════════════════════════")

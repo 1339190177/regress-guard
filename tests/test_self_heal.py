@@ -1,5 +1,6 @@
 """self_heal（SessionStart 自愈）的单元测试——老项目 README 自动迁移。"""
 import os
+import shutil
 import sys
 
 HEAL = os.path.join(os.path.dirname(__file__), "..", "hooks", "scripts", "self_heal.py")
@@ -368,3 +369,71 @@ def test_ratio_normal_no_reminder(tmp_path, monkeypatch):
                            {"read_before_edit_ratio": 2})
     ctx = _json.loads(out).get("additionalContext", "") or ""
     assert "读门禁降级中" not in ctx
+
+
+# ─── 批233（评审 P1-8）：自动升级不从含未提交改动的源码树发生 ──
+
+def test_heal_skips_upgrade_from_dirty_source(tmp_path, monkeypatch):
+    """源码版本更高但装机面不干净 → 不升级、已装副本不变、出路报出来；提交后
+    照常升级并落来源戳；非 git 树（git 不可用同理）照常升级——来源探测不许把
+    自愈搞停。"""
+    import subprocess
+    sh = _load_heal(tmp_path, monkeypatch)
+    hook_home = tmp_path / "hookhome"
+    (hook_home / "lib").mkdir(parents=True)
+    (hook_home / ".source").write_text("source_version=1.0.0\n", encoding="utf-8")
+    src = tmp_path / "repo"
+    for d in ("hooks/scripts/lib", "commands", "templates", ".zcode-plugin"):
+        (src / d).mkdir(parents=True)
+    (src / "install.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+    (src / ".zcode-plugin" / "plugin.json").write_text('{"version": "1.1.0"}', encoding="utf-8")
+    (src / "hooks" / "scripts" / "lib" / "x.py").write_text("a = 1\n", encoding="utf-8")
+    monkeypatch.setattr(sh, "SOURCE_CANDIDATES", [str(src)])
+
+    def git(*args):
+        subprocess.run(["git", "-C", str(src), "-c", "user.name=t", "-c", "user.email=t@t",
+                        "-c", "commit.gpgsign=false", *args],
+                       check=True, capture_output=True, timeout=30)
+
+    git("init", "-q")
+    git("add", "-A")
+    git("commit", "-q", "-m", "init")
+    (src / "hooks" / "scripts" / "lib" / "x.py").write_text("a = 2\n", encoding="utf-8")
+
+    _, healed = sh.check_and_heal()
+    assert not any("自动升级" in h for h in healed), healed
+    assert sh.HELD_UPGRADE and "未自动升级" in sh.HELD_UPGRADE[0]
+    assert "--allow-dirty" in sh.HELD_UPGRADE[0], "搁置必须给出路"
+    assert sh.get_installed_version() == "1.0.0"
+    assert not (hook_home / "lib" / "x.py").exists(), "已装副本不得被未提交改动覆盖"
+
+    git("commit", "-q", "-am", "x")
+    sh.HELD_UPGRADE.clear()
+    _, healed = sh.check_and_heal()
+    assert any("自动升级 v1.0.0 → v1.1.0" in h for h in healed), healed
+    stamp = (hook_home / ".source").read_text(encoding="utf-8")
+    assert "source_dirty=0" in stamp and "source_commit=" in stamp
+
+    shutil.rmtree(src / ".git")  # 非 git 树
+    (hook_home / ".source").write_text("source_version=1.0.0\n", encoding="utf-8")
+    _, healed = sh.check_and_heal()
+    assert any("自动升级" in h for h in healed), healed
+
+
+def test_held_upgrade_reaches_session_context(tmp_path, monkeypatch, capsys):
+    """搁置说明进会话上下文（人看得到），且不再报「重启会话即同步」的版本漂移。"""
+    import json as _json
+    sh = _load_heal(tmp_path, monkeypatch)
+    sh.HELD_UPGRADE.append("源码树 v9 未自动升级（已装 v1 不变）：测试桩")
+    monkeypatch.setattr(sh, "check_and_heal", lambda: ([], []))
+    monkeypatch.setattr(sh, "_gc_tmp_state", lambda *a, **k: None)
+    monkeypatch.setattr(sh, "check_version_drift",
+                        lambda: (_ for _ in ()).throw(AssertionError("不应报版本漂移")))
+    import contextlib
+    import io
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        sh.main()
+    ctx = _json.loads(buf.getvalue()).get("additionalContext", "")
+    assert "未自动升级" in ctx
+    assert not sh.HELD_UPGRADE, "跨会话不得残留上一轮的搁置说明"

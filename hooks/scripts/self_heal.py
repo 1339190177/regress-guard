@@ -70,6 +70,7 @@ REQUIRED_LIB_FILES = [
     "secret_scan.py", "test_cache.py", "veto_search.py", "advisor_token.py",
     "agent_hooks_adapter.py",
     "host_env.py",  # 批166：宿主方言垫片（dsh 桥 session/工具名，部署对账卫兵点名入册）
+    "provenance.py",  # 批233：装机来源追踪（install.py 与自愈共用；缺失则自愈按不脏放行升级）
 ]
 REQUIRED_COMMANDS = [
     "regress-init", "regress-plan", "regress-track", "regress-verify",
@@ -180,15 +181,33 @@ def do_upgrade(source):
     if os.path.exists(src):
         shutil.copy2(src, os.path.join(HOOK_HOME, "lib", "self_heal.py"))
 
-    # 更新版本标记
+    # 更新版本标记（来源行与 install.py 的戳同形——升级只从干净源码树发生，
+    # 见 check_and_heal；探测不到提交号记 unknown）
     meta_path = os.path.join(HOOK_HOME, ".source")
     with open(meta_path, "w", encoding="utf-8") as f:
         f.write(f"source_path={source}\n")
         f.write(f"source_version={get_source_version(source)}\n")
         import datetime
         f.write(f"upgraded_at={datetime.datetime.now().isoformat()}\n")
+        f.write(f"source_commit={_source_provenance(source).get('commit') or 'unknown'}\n")
+        f.write("source_dirty=0\n")
 
     return upgraded
+
+
+def _source_provenance(source):
+    """源码树的装机来源（批233，评审 P1-8）。探测失败按「不脏」返回——自愈的头号
+    职责是补缺失文件，来源检查只管「要不要自动升级」，不许它把自愈搞停。
+    预算收到 3 秒：本钩子注册的超时是 5 秒。"""
+    try:
+        from provenance import source_provenance
+        return source_provenance(source, timeout=3.0)
+    except Exception:
+        return {"commit": "unknown", "dirty": []}
+
+
+# 自动升级因源码树不干净而搁置时的说明（main 取走并注入会话上下文）
+HELD_UPGRADE: list = []
 
 
 def verify_content_integrity(source):
@@ -401,6 +420,19 @@ def check_and_heal():
         installed_ver = get_installed_version()
         source_ver = get_source_version(source)
         if _ver_gt(source_ver, installed_ver):
+            dirty = _source_provenance(source).get("dirty") or []
+            if dirty:
+                # 批233（评审 P1-8）：不从含未提交改动的源码树自动升级——会话启动
+                # 自愈是第三条装机路径，升级后全机会话立刻跑上未过门禁的代码。
+                # 版本号一改就触发，多会话环境下等于把开发中的工作树直接上线。
+                shown = ", ".join(os.path.basename(d) for d in dirty[:4])
+                HELD_UPGRADE.append(
+                    f"源码树 v{source_ver} 未自动升级（已装 v{installed_ver} 不变）："
+                    f"装机面含 {len(dirty)} 个未提交改动（{shown}"
+                    f"{'…' if len(dirty) > 4 else ''}）——实时钩子跑的就是装进去的"
+                    f"代码。先提交后重启会话，或手动 python install.py --allow-dirty")
+                print(f"REGRESS-GUARD: ⚠️ {HELD_UPGRADE[-1]}", file=sys.stderr)
+                return issues, healed
             upgraded = do_upgrade(source)
             healed.append(f"自动升级 v{installed_ver} → v{source_ver}（{len(upgraded)} 个文件）")
             # 120：升级后仍对账（do_upgrade 排除 self_heal 自己——lib/self_heal.py
@@ -580,12 +612,16 @@ def main():
         return
 
     issues, healed = check_and_heal()
+    held = list(HELD_UPGRADE)
+    HELD_UPGRADE.clear()
     gc_note = _gc_tmp_state()
     if gc_note:
         healed.append(gc_note)
     check_bridge_registration()
-    check_version_drift()
-    _degraded = []  # 批142：降级残留提醒（持态非事件，会话级节奏）
+    if not held:
+        # 升级被搁置时版本号必然不等，但「重启会话即同步」并不成立——不报版本漂移
+        check_version_drift()
+    _degraded = list(held)  # 批142：降级残留提醒（持态非事件，会话级节奏）
 
     # 老项目自动升级：零号入口缺失即补（幂等，永不覆盖已定制内容）
     rg = _current_regress_dir()
@@ -623,6 +659,8 @@ def main():
     elif issues:
         msg = "regress-guard 警告：以下文件缺失且无法自动恢复：\n" + "\n".join(f"  - {i}" for i in issues)
         msg += "\n\n建议重新运行 /regress-install"
+        if context:
+            msg += "\n\n" + context
         print(json.dumps({"status": "warning", "additionalContext": msg}))
     elif context:
         # 哨兵（有活跃任务时）或摘要变化时注入

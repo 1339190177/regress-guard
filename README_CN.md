@@ -19,6 +19,8 @@
 
 **开发轨（现行）**：克隆本仓后 `python3 install.py`（Windows：`python install.py`；POSIX 亦可 `bash install.sh`；或对 AI 说 `/regress-install`）
 ——脚本拷贝钩子到 `~/.zcode/regress-guard-hooks` 并写用户级注册，附带三查自检。
+钩子每次调用都从磁盘重读，装进去的就是全机会话立刻在跑的代码——所以装机面
+（hooks / templates / commands / 手册两份 / plugin.json）有未提交改动时安装器**拒装并列出文件**：先提交（门禁会跑测试），或 `--allow-dirty` 显式承担；`.source` 记源码提交号与脏文件，会话启动自愈也不从脏源码树自动升级。`python3 install.py --help` 只打印用法。
 两轨只取其一，同装会双份钩子。
 
 ## 五分钟上手
@@ -99,6 +101,7 @@ ignored），AI 无投票权——门禁数字不自己给自己打分，比厂�
 | **经验注入** | 启动时摘要注入（防重复门） | 项目规律变化时 |
 | **执行阀** | PreToolUse(Bash) 令牌制 | 不可逆命令时 |
 | **守卫 fail-closed（宿主层）** | 提交门禁 / 边界守卫 / 执行阀的钩子条目带 `onError:"deny"`；安装后自检第五查对账 | 钩子超时或起不来时——拦而不放；新会话起生效 |
+| **装机来源追踪** | 装机面（hooks / templates / commands / 手册 / plugin.json）有未提交改动时真机装机拒装并列出文件（`--allow-dirty` 显式承担）；`.source` 记源码提交号与脏文件；会话启动自愈不从脏源码树自动升级 | 手动装机与会话启动时 |
 | **开发边界守卫** | PreToolUse(Edit/Write) 事前拦截越界编辑；track 回写即扩界 | 活跃清单存在时 |
 | **计划审批落产物** | planning 清单边界内拦编辑；plan_approve.py 转写 approved.{at,note} + base_head 漂移检查；人类可直接填 approved.at（产物直通） | /regress-plan 步骤 5 |
 | **现场重建** | /regress-resume 从 .regress/ 产物层单侧重建工作现场（不依赖对话） | 断点续作时 |
@@ -178,7 +181,7 @@ ignored），AI 无投票权——门禁数字不自己给自己打分，比厂�
 
 **实况（由 gen_reference.py 生成，勿手改本区）**
 
-- 命令：16 个 · hook 注册：12 个事件条目 · 测试函数：1115 个
+- 命令：16 个 · hook 注册：12 个事件条目 · 测试函数：1144 个
 
 | 命令 | 说明 |
 |---|---|

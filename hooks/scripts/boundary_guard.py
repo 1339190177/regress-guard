@@ -18,6 +18,12 @@
 禁改区的合法出口：/regress-bypass <分钟>（赦后记债）或改 config。
 关闭：.regress/config.json 设 "boundary_enforced": false。
 
+多层 .regress 根（v1.93 起并集；批233 补测试落地）：find_project_dir 停在最近的
+.regress 根，会话锚在子层（子包 / worktree）时父层清单与禁改区整体失明。祖先链上
+其余 .regress 根一并收集——活跃清单、禁改区、常设白名单取并集，bypass 任一层生效
+即赦。路径按「各根相对路径同形」匹配：父层清单的 src/** 也能命中子层的 src/，
+与精确集的后缀匹配是同一取舍（宁宽勿锁死）；非祖先的同级 .regress 不并入。
+
 v1.20：字段读取与可编辑性判定收敛到 lib/manifest_fields.py（单一来源）。
 
 退出码：0=放行，2=阻断
@@ -69,6 +75,31 @@ def find_project_dir():
             return None
         d = parent
     return None
+
+
+def collect_project_dirs(anchor_dir):
+    """v1.93：祖先链全 .regress 根收集（批233 补测试落地）。
+
+    病根：find_project_dir 停在最近的 .regress 根——双层布局（主仓根 +
+    子包各一份 .regress）下 cwd 锚在子包 / worktree 时主仓清单失明（worktree
+    作业全靠 bypass 窗口续命，单会话 6 窗实证）。返回锚定根起向上全部含
+    .regress 的目录（最近者优先），边界判定取并集。
+
+    出处置信度：并集语义由并行会话于 2026-11-22 写入并在真机运行两天半，
+    原作者不在场；批233 只补测试与三处拉齐，判定未动。提交门禁的越界检查
+    仍只认最近一层——守卫按并集拦、门禁按单层放，是已知残余。"""
+    if not anchor_dir:
+        return []
+    d = os.path.abspath(anchor_dir)
+    roots = []
+    for _ in range(10):
+        if os.path.isdir(os.path.join(d, ".regress")):
+            roots.append(d)
+        parent = os.path.dirname(d)
+        if parent == d:
+            break
+        d = parent
+    return roots
 
 
 def config_disables_boundary(project_dir):
@@ -392,8 +423,9 @@ def _escape_valve_open():
     try:
         project_dir = find_project_dir()
         if project_dir and (config_disables_boundary(project_dir)
-                            or bypass_active(project_dir)):
-            return True
+                            or any(bypass_active(root) for root in
+                                   collect_project_dirs(project_dir))):
+            return True  # 批233：赦免与 main 同走多层并集——父层 bypass 也救得回
     except Exception:
         pass
     return False
@@ -476,14 +508,21 @@ def main():
         sys.exit(0)
 
     # ─── 0. 赦免权（统一逃生口）：bypass 有效期内放行一切编辑 ───
-    if bypass_active(project_dir):
+    # v1.93：双层/worktree 根并集——bypass 任一层生效即赦；forbidden/include/清单并集
+    roots = collect_project_dirs(project_dir) or [project_dir]
+    if any(bypass_active(root) for root in roots):
         sys.exit(0)
 
-    forb = forbidden_globs(project_dir)
-    stand_include = boundary_include(project_dir)  # v1.34 常设白名单
+    forb = sorted({g for root in roots for g in forbidden_globs(root)})
+    stand_include = sorted({g for root in roots for g in boundary_include(root)})  # v1.34 常设白名单
     my_sid = (os.environ.get("CLAUDE_SESSION_ID")
               or os.environ.get("ZCODE_SESSION_ID") or "")
-    manifests = active_manifests(project_dir)
+    manifests, seen_mf = [], set()
+    for root in roots:  # v1.93：各根活跃清单并集（同文件去重）
+        for mf in active_manifests(root):
+            if mf not in seen_mf:
+                seen_mf.add(mf)
+                manifests.append(mf)
     boundaries = []
     for mf in manifests:
         patterns, exact, mid, status, approved_at = parse_boundary(mf)
@@ -495,18 +534,24 @@ def main():
     for fp in fps:
         fp_abs = os.path.abspath(
             fp if os.path.isabs(fp) else os.path.join(project_dir, fp))
-        try:
-            fp_rel = os.path.relpath(fp_abs, project_dir).replace(os.sep, "/")
-        except ValueError:
-            fp_rel = fp_abs.replace(os.sep, "/")
-        if fp_rel.startswith("../"):
-            # 项目目录之外的文件：一律视为边界外（除非豁免路径）
-            fp_rel = os.path.normpath(fp_abs).replace(os.sep, "/")
-        if is_exempt(fp_rel, fp_abs):
+        # v1.93：相对路径候选=各 .regress 根各一份（worktree 目标对 worktree 根
+        # 去 work/ 前缀后与清单 pattern 同形；主仓候选保留全前缀语义不变）。
+        rels = []
+        for root in roots:
+            try:
+                rel = os.path.relpath(fp_abs, root).replace(os.sep, "/")
+            except ValueError:
+                rel = fp_abs.replace(os.sep, "/")
+            if rel.startswith("../"):
+                rel = os.path.normpath(fp_abs).replace(os.sep, "/")
+            if rel not in rels:
+                rels.append(rel)
+        fp_rel = rels[0]
+        if any(is_exempt(rel, fp_abs) for rel in rels):
             continue
 
         # ─── 1. 项目级禁改区：与任务无关，任何状态都拦 ───
-        if forb and path_matches(fp_rel, forb, []):
+        if forb and any(path_matches(rel, forb, []) for rel in rels):
             print(
                 f"REGRESS-GUARD: ⛔ 项目禁改区\n"
                 f"  {fp_rel}{via}\n"
@@ -520,12 +565,12 @@ def main():
 
         # ─── 1.5 常设白名单（v1.34）：config boundary.include——装机类机级
         #      路径的合法出口。forbidden 先于 include（deny 优先于 allow）。
-        if stand_include and path_matches(fp_rel, stand_include, []):
+        if stand_include and any(path_matches(rel, stand_include, []) for rel in rels):
             continue
 
         matched = [(mf, mid, status, appr, _manifest_session(mf))
                    for mf, patterns, exact, mid, status, appr in boundaries
-                   if path_matches(fp_rel, patterns, exact)]
+                   if any(path_matches(rel, patterns, exact) for rel in rels)]
         # ─── 1.6 跨会话编辑守卫（v1.34，标本5 活体编辑竞态）：文件在他会话
         #      活跃清单边界内——冲突只在集成态现形，编辑时就对焦比提交后
         #      回滚便宜。无戳清单不受影响（共享语义）。

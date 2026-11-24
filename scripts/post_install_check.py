@@ -45,6 +45,27 @@ def _referenced_scripts(src_root):
     return names
 
 
+def _read_provenance(installed):
+    """.source 戳的来源行 → (提交号, 脏文件数, 脏文件串)；无来源行返回 None。"""
+    fields = {}
+    try:
+        with open(os.path.join(installed, ".source"), encoding="utf-8") as f:
+            for line in f:
+                if line.startswith(("source_commit=", "source_dirty=",
+                                    "source_dirty_files=")):
+                    k, v = line.rstrip("\n").split("=", 1)
+                    fields[k] = v.strip()
+    except OSError:
+        return None
+    if "source_dirty" not in fields:
+        return None
+    try:
+        return (fields.get("source_commit", "unknown"),
+                int(fields["source_dirty"] or 0), fields.get("source_dirty_files", ""))
+    except ValueError:
+        return None
+
+
 def main(src_root=None, installed=None, config_json=None):
     src_root = src_root or os.path.abspath(
         os.path.join(os.path.dirname(__file__), ".."))
@@ -128,6 +149,19 @@ def main(src_root=None, installed=None, config_json=None):
     elif src_ver and stamp_ver:
         fails.append("版本面")
         print(f"❌ 版本面：已装 v{stamp_ver}（{form}） != 源仓 v{src_ver}")
+
+    # ③b 来源提示（批233，评审 P1-8）：.source 戳的提交号与脏标记——装进去的
+    #     到底是哪个提交。只提示不计红：自检跑在装机之后，木已成舟，红只会误导；
+    #     旧戳没有这几行则不提。
+    prov = _read_provenance(installed)
+    if prov is not None:
+        commit, dirty_n, dirty_files = prov
+        if dirty_n:
+            shown = f"（{dirty_files}）" if dirty_files else ""
+            print(f"⚠️ 来源面：已装副本来自含 {dirty_n} 个未提交改动的源码树"
+                  f"（提交 {commit}）{shown}——实时钩子跑的就是这份未过门禁的代码")
+        else:
+            print(f"ℹ️ 来源面：已装副本来自提交 {commit}，装机面干净")
 
     # ④ 注册重复面（批135）：config Stop 事件只许一组 regress 条目
     #    （install.sh 旧幂等过滤只认 reflection_check——独立 stop_notify 残留

@@ -185,3 +185,35 @@ def test_cli_forwards_config_argument(tmp_path):
                        errors="replace", timeout=60)
     assert r.returncode == 1, r.stdout[-400:]
     assert "失败策略面" in r.stdout and "execution_valve" in r.stdout
+
+
+def _stamp_with(extra):
+    return "source_path=/x\nsource_version=9.9.9\n" + extra
+
+
+def test_provenance_dirty_warns_but_not_red(tmp_path, capsys):
+    """批233（评审 P1-8）：.source 记着脏来源 → ⚠️ 来源面点名提交号与文件，不计红
+    （自检跑在装机之后，木已成舟，红只会误导）。"""
+    m = _load()
+    src, ins = _good_tree(tmp_path)
+    (tmp_path / "ins" / ".source").write_text(_stamp_with(
+        "source_commit=abc1234\nsource_dirty=2\n"
+        "source_dirty_files=hooks/a.py, lib/b.py\n"), encoding="utf-8")
+    assert m.main(src, ins, str(tmp_path / "no-config.json")) == 0
+    out = capsys.readouterr().out
+    assert "⚠️ 来源面" in out and "abc1234" in out and "hooks/a.py" in out
+    assert "五查全绿" in out
+
+
+def test_provenance_clean_info_and_old_stamp_silent(tmp_path, capsys):
+    """干净来源给 ℹ️ 提示；旧戳（没有来源行）不提。"""
+    m = _load()
+    src, ins = _good_tree(tmp_path)
+    (tmp_path / "ins" / ".source").write_text(
+        _stamp_with("source_commit=abc1234\nsource_dirty=0\n"), encoding="utf-8")
+    assert m.main(src, ins, str(tmp_path / "no-config.json")) == 0
+    out = capsys.readouterr().out
+    assert "ℹ️ 来源面" in out and "abc1234" in out and "⚠️ 来源面" not in out
+    (tmp_path / "ins" / ".source").write_text(_stamp_with(""), encoding="utf-8")
+    assert m.main(src, ins, str(tmp_path / "no-config.json")) == 0
+    assert "来源面" not in capsys.readouterr().out

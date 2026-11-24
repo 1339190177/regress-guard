@@ -63,11 +63,18 @@ def collect_boundaries(project_dir, my_ids):
     受阻清单, 活跃清单数)。
 
     归属判定与边界守卫同口径：无 session 戳=共享（记本会话）；戳在本会话
-    身份集合内=本会话；其余=他会话。只读复用 boundary_guard 里已提交的
-    函数（find_project_dir / active_manifests / parse_boundary /
-    _manifest_session）——不依赖并行在途的多根并集补丁。"""
+    身份集合内=本会话；其余=他会话。只读复用 boundary_guard 的函数
+    （collect_project_dirs / active_manifests / parse_boundary /
+    _manifest_session），清单范围与边界守卫同口径：祖先链上各 .regress 根
+    取并集（批233）——守卫按并集拦，这里只报最近一层的话，子代理会被告知
+    一个比实际窄的边界。"""
     import boundary_guard as bg
-    mfs = bg.active_manifests(project_dir)
+    mfs, seen = [], set()
+    for root in bg.collect_project_dirs(project_dir) or [project_dir]:
+        for mf in bg.active_manifests(root):
+            if mf not in seen:
+                seen.add(mf)
+                mfs.append(mf)
     rows, gated, used = [], False, 0
     for mf in mfs:
         try:
