@@ -59,7 +59,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "Bash|Edit|Write",
+        "matcher": "Bash|Edit|Write|CronCreate|CronUpdate|CronDelete",
         "hooks": [
           {
             "type": "command",

@@ -276,8 +276,11 @@ def register_hooks() -> None:
         "timeout": 5,
         "statusMessage": "regress-guard: 风险与重复信号采集...",
     }
+    # 批237（评审 P1-6）：matcher 加定时任务三工具——创建 / 改 schedule / 删除落
+    # cron_change 化石（前沿协议「自动化变更必须落账」的机器执行位）。只入账不拦。
     events["PostToolUse"] = _drop(events.get("PostToolUse", []), "risk_watch") + [
-        {"matcher": "Bash|Edit|Write", "hooks": [risk_entry]}]
+        {"matcher": "Bash|Edit|Write|CronCreate|CronUpdate|CronDelete",
+         "hooks": [risk_entry]}]
 
     # SessionStart(compact): 压缩记忆降级警告
     compact_entry = {

@@ -93,6 +93,28 @@ def is_risky(tool, tool_input):
     return None
 
 
+# 批237（评审 P1-6）：定时任务变更入账——前沿协议写明「自动化变更必须落账」，
+# 此前没有任何机器执行位。只记标题、cron 表达式、定时任务号、prompt 的长度与
+# 指纹：不落 prompt 全文——宿主里这些 prompt 带生产机地址，地层随仓库走。
+CRON_TOOLS = ("CronCreate", "CronUpdate", "CronDelete")
+
+
+def cron_change(tool, tool_input):
+    """定时任务变更的入账字段；不是这类调用返回 None。"""
+    if tool not in CRON_TOOLS or not isinstance(tool_input, dict):
+        return None
+    import hashlib
+    prompt = str(tool_input.get("prompt") or "")
+    return {
+        "title": str(tool_input.get("title") or "")[:120],
+        "cron": str(tool_input.get("cron") or tool_input.get("cron_expr") or "")[:60],
+        "automation": str(tool_input.get("id") or "")[:80],
+        "prompt_chars": len(prompt),
+        "prompt_sha": (hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:12]
+                       if prompt else ""),
+    }
+
+
 def normalize_sig(tool, tool_input):
     """与 fail_watch 相同的归一化：Bash 取前两段；Edit/Write 取文件路径。"""
     if not isinstance(tool_input, dict):
@@ -209,6 +231,10 @@ def main():
 
     if tool in ("Edit", "Write"):
         _manifest_event(tool, tool_input)
+
+    change = cron_change(tool, tool_input)
+    if change:
+        journal_append("cron_change", tool=tool, **change)
 
     detail = is_risky(tool, tool_input)
     if detail:

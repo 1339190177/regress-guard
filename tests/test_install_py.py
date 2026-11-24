@@ -290,3 +290,18 @@ def test_install_stamp_has_provenance_lines(tmp_path):
     stamp = (zh / "regress-guard-hooks" / ".source").read_text(encoding="utf-8")
     assert "source_commit=" in stamp and "source_dirty=" in stamp
     assert "installed_at=" in stamp, "既有时间戳行不得丢"
+
+
+def test_install_risk_watch_covers_cron_tools(tmp_path):
+    """批237（评审 P1-6）：risk_watch 的 PostToolUse 条目含定时任务三工具——
+    创建 / 修改 / 删除的调用入账。安装轨与插件轨两处注册面同款（契约测试对
+    hooks.json 另有一条）。"""
+    zh = _sandbox(tmp_path)
+    _install(zh)
+    # 按命令末尾的脚本名认条目——不能对整条 JSON 做子串匹配：pytest 用测试函数名
+    # 给临时目录命名，本用例的名字里就含 risk_watch，路径会让每条钩子都「命中」
+    (entry,) = [e for e in _events(zh)["PostToolUse"]
+                if any(str(h.get("command", "")).endswith(" risk_watch.py")
+                       for h in e["hooks"])]
+    assert set(entry["matcher"].split("|")) >= {
+        "Bash", "Edit", "Write", "CronCreate", "CronUpdate", "CronDelete"}

@@ -398,7 +398,11 @@ bash scripts/clean_env_check.sh        # venv 从零装 requirements-dev 跑全�
 - `how` 语义：advisor=已对质顾问 / self=自行判断（须标注未获第二意见）/
   not_correction=判定非纠正（FP 出口——叙事性"不对"实测会误埋）
 - 硬约束语式（一定/必须/不许…+方向词）另埋 `user_constraint` 化石 → Stop
-  侧提醒红线落盘（授权/门槛类约束不能只活在对话里）
+  侧提醒红线落盘（授权/门槛类约束不能只活在对话里）。v2.8.34（批237）起两条
+  写入纪律：**同会话同文本只记一次**（定时任务每轮提交同一份 prompt，此前每轮
+  一条——全机 1765 条里 678 条是三条模板的重复；只去重、不改写已落的条目，
+  会话号取不到时不做去重）；约束与纠正的**摘录里 IPv4 换成占位**（这些 prompt
+  常带生产机地址，而地层随仓库走；失败签名、命令头一类化石不动）
 - digest 纳入纠正聚类：同主题纠正跨会话 ≥2 次 = 规律候选（/regress-learn 消费）
 - 重任务检测（发布/开源/公网类）+ 无活跃清单 → 一行 M 档建议（f77a+0158a98b
   两标本=钩子在场清单缺席，M/L 纪律全空转）
@@ -938,8 +942,13 @@ Stop 钩子的九项检查此前在 ZCode 下到不了模型，有两个独立�
 | 主会话的 Bash / Edit / Write | 是 | 边界守卫、执行阀、提交门禁、先读后改 |
 | 主会话派发子代理的那一次调用（Agent / Task） | 是（派发口） | agent_dispatch_guard：注入纪律与边界、入账、可选硬拒绝 |
 | 子代理内部的工具调用 | **否** | 无机器兜底——靠注入的纪律 + 主会话集成态核对 |
-| Bash / Edit / Write 之外的工具（MCP、node_repl、会话与定时任务类） | 否（未注册） | 未治理 |
+| 定时任务的创建 / 修改 / 删除（CronCreate / CronUpdate / CronDelete） | 是（PostToolUse，只入账） | risk_watch 落 `cron_change`：标题、cron 表达式、定时任务号、prompt 长度与指纹——不落全文（带生产机地址，地层随仓库走）、不拦 |
+| Bash / Edit / Write 与定时任务之外的工具（MCP、node_repl、会话类） | 否（未注册） | 未治理 |
 | 终端 / IDE / dsh worker 的提交 | 否 | git 观测钩子只记不拦（带外提交） |
+
+定时任务这条只记「变了」，不记「变成什么」：prompt 指针变了就是模板改了，
+全文在宿主自己的表里。判「这条输入是人还是定时任务」不做——要读宿主内部库
+并靠文本比对，耦合脆弱，留给人裁。
 
 **派发口做什么**（`hooks/scripts/agent_dispatch_guard.py`，matcher `Agent|Task`）：
 

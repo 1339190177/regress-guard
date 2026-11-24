@@ -118,6 +118,12 @@ changes until you `/regress-init`). Once a manifest is active:
   just been blocked; repayment state is replayed from history (a later
   gated pass by the same session is a **proxy**, reported separately from
   an explicit confirmation), and unpaid windows are named at end of turn.
+- Creating, rescheduling or deleting an automation (`CronCreate` /
+  `CronUpdate` / `CronDelete`) is journaled as `cron_change` (title, cron
+  expression, prompt length and digest — never the prompt text, which often
+  carries production addresses into a repo-tracked layer). Prompt-derived
+  `user_constraint` fossils are recorded once per session and text, and
+  IPv4 literals in those excerpts are masked.
 
 Note on `RG_*` env switches: hooks registered via `launcher.js` run in a
 **sanitized environment** (v1.69) — `RG_*`/`WECOM_*`/`GIT_*` variables set
@@ -186,7 +192,7 @@ MIT. Third-party: none at runtime (stdlib only).
 
 **实况（由 gen_reference.py 生成，勿手改本区）**
 
-- 命令：16 个 · hook 注册：12 个事件条目 · 测试函数：1181 个
+- 命令：16 个 · hook 注册：12 个事件条目 · 测试函数：1187 个
 
 | 命令 | 说明 |
 |---|---|

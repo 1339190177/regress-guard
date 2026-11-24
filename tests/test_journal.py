@@ -104,6 +104,71 @@ def test_risk_watch_journals_risk_not_usage(tmp_path):
     assert "usage" not in kinds  # 普查不入地层
 
 
+def test_risk_watch_journals_cron_change(tmp_path):
+    """批237（评审 P1-6）：定时任务的创建 / 修改 / 删除落 cron_change——标题、
+    cron 表达式、定时任务号、prompt 长度与指纹。不落 prompt 全文：宿主里这些
+    prompt 带生产机地址，地层随仓库走。"""
+    proj, tmpdir = tmp_path / "proj", tmp_path / "tmp"
+    (proj / ".regress").mkdir(parents=True)
+    tmpdir.mkdir()
+    prompt = "每 30 分钟巡检生产机 47.108.225.25，禁止一切写操作"
+    _feed(RISK_WATCH, {"tool_name": "CronCreate", "tool_input": {
+        "title": "每30分钟巡检", "cron": "*/30 * * * *", "prompt": prompt,
+        "recurring": True}}, proj, tmpdir)
+    _feed(RISK_WATCH, {"tool_name": "CronUpdate", "tool_input": {
+        "id": "automation-abc", "title": "改名"}}, proj, tmpdir)
+    _feed(RISK_WATCH, {"tool_name": "CronList", "tool_input": {}}, proj, tmpdir)
+    rows = [e for e in load_journal(str(proj)) if e["kind"] == "cron_change"]
+    assert [r["tool"] for r in rows] == ["CronCreate", "CronUpdate"]
+    assert rows[0]["title"] == "每30分钟巡检" and rows[0]["cron"] == "*/30 * * * *"
+    assert rows[0]["prompt_chars"] == len(prompt) and len(rows[0]["prompt_sha"]) == 12
+    assert rows[1]["automation"] == "automation-abc" and rows[1]["prompt_sha"] == ""
+    dumped = json.dumps(rows, ensure_ascii=False)
+    assert "巡检生产机" not in dumped and "47.108.225.25" not in dumped, "prompt 全文不得入地层"
+
+
+def test_prompt_constraint_deduped_per_session(tmp_path):
+    """批237：同会话同文本的约束只记一次（定时任务每轮提交同一份 prompt，
+    此前每轮一条）；换了会话、或文本不同，照常落。只去重、不改写已落的条目。"""
+    proj, tmpdir = tmp_path / "proj", tmp_path / "tmp"
+    (proj / ".regress").mkdir(parents=True)
+    tmpdir.mkdir()
+    same = "发布到公网之前 一定要人类审查"
+    other = "发布到公网之前 一定要双人审查"
+    for sid, text, expected in (("sess-a", same, 1), ("sess-a", same, 1),
+                                ("sess-a", other, 2), ("sess-b", same, 3)):
+        _feed(PROMPT_HOOK, {"prompt": text}, proj, tmpdir, {"CLAUDE_SESSION_ID": sid})
+        rows = [e for e in load_journal(str(proj)) if e["kind"] == "user_constraint"]
+        assert len(rows) == expected, (sid, text, rows)
+
+
+def test_prompt_constraint_no_session_no_dedupe(tmp_path):
+    """会话号取不到时不做去重——宁可多记，不吞真人的红线。"""
+    proj, tmpdir = tmp_path / "proj", tmp_path / "tmp"
+    (proj / ".regress").mkdir(parents=True)
+    tmpdir.mkdir()
+    for _ in range(2):
+        _feed(PROMPT_HOOK, {"prompt": "发布到公网之前 一定要人类审查"}, proj, tmpdir,
+              {"CLAUDE_SESSION_ID": "", "ZCODE_SESSION_ID": ""})
+    rows = [e for e in load_journal(str(proj)) if e["kind"] == "user_constraint"]
+    assert len(rows) == 2
+
+
+def test_prompt_excerpts_mask_addresses(tmp_path):
+    """约束与纠正的摘录里 IPv4 换成占位：这些 prompt 常带生产机地址，而地层
+    随仓库走。"""
+    proj, tmpdir = tmp_path / "proj", tmp_path / "tmp"
+    (proj / ".regress").mkdir(parents=True)
+    tmpdir.mkdir()
+    _feed(PROMPT_HOOK, {"prompt": "生产机 47.108.225.25 一定要人类审查后才能重启"},
+          proj, tmpdir, {"CLAUDE_SESSION_ID": "s1"})
+    _feed(PROMPT_HOOK, {"prompt": "你连的 10.0.0.8 不对，是另一台"}, proj, tmpdir,
+          {"CLAUDE_SESSION_ID": "s1"})
+    text = json.dumps(load_journal(str(proj)), ensure_ascii=False)
+    assert "47.108.225.25" not in text and "10.0.0.8" not in text
+    assert "生产机 <addr> 一定要人类审查" in text and "你连的 <addr> 不对" in text
+
+
 def test_prompt_correction_journals(tmp_path):
     proj, tmpdir = tmp_path / "proj", tmp_path / "tmp"
     (proj / ".regress").mkdir(parents=True)

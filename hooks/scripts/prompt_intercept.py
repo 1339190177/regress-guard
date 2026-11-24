@@ -229,6 +229,40 @@ CONSTRAINT_DIRECTION_RE = re.compile(
 HEAVY_TASK_RE = re.compile(r"发布|开源|推送|公网|删.{0,6}历史|重建仓|推到.{0,6}上")
 
 
+# ── 批237（评审 P1-6）：入口化石的去噪与打码 ──
+# 定时任务每轮提交同一份 prompt，约束语式每次都命中：全机 1765 条 user_constraint
+# 里 678 条是三条模板的重复（本工作区 97 条里 84 条）。同会话同文本只记一次。
+# 摘录里再加一道打码：这些 prompt 常带生产机地址，而地层随仓库走。
+_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_CONSTRAINT_DEDUPE_SCAN = 400   # 只查地层尾部（长寿地层 O(cap)）
+
+
+def _mask_addresses(text):
+    """约束与纠正摘录里的 IPv4 字样换成占位——地址对提醒文本没有诊断价值。
+    只打码摘录；失败签名、命令头一类化石不动（那里的地址有诊断价值）。"""
+    return _IPV4_RE.sub("<addr>", text)
+
+
+def _constraint_already_journaled(excerpt):
+    """同会话同文本的 user_constraint 已在地层尾部。只去重、不合并、不改写
+    （地层 append-only，去重发生在写入之前）。会话号取不到时不做去重——
+    宁可多记，不吞真人的红线。"""
+    sid = (os.environ.get("CLAUDE_SESSION_ID")
+           or os.environ.get("ZCODE_SESSION_ID") or "")
+    if not sid:
+        return False
+    try:
+        import journal
+        project_dir = journal._find_project_dir()  # 与 journal_append 同源上溯
+        if not project_dir:
+            return False
+        return any(e.get("kind") == "user_constraint" and e.get("session") == sid
+                   and e.get("excerpt") == excerpt
+                   for e in journal.load_journal(project_dir)[-_CONSTRAINT_DEDUPE_SCAN:])
+    except Exception:
+        return False
+
+
 def correction_reminder(text):
     """检测到用户纠正 → 注入"先向顾问求证方向，再动手"。"""
     m = CORRECTION_RE.search(text)
@@ -284,13 +318,15 @@ def analyze_prompt(text):
     cr = correction_reminder(clean)
     if cr:
         reminders.append(cr)
-        journal_append("user_correction", excerpt=clean[:200])  # 纠正化石入地层
+        journal_append("user_correction", excerpt=_mask_addresses(clean[:200]))  # 纠正化石入地层
 
     # 0.6 硬约束埋点（v1.94.0，122）：约束语式+方向词共现 → user_constraint
     # 化石（红线机械可见）。不注入提醒——约束已在用户原话里，AI 天然可见；
     # 埋点为的是 Stop 侧"红线落盘"提醒和 /regress-learn 考古有据可挖。
     if (CONSTRAINT_RE.search(clean) and CONSTRAINT_DIRECTION_RE.search(clean)):
-        journal_append("user_constraint", excerpt=clean[:200])
+        excerpt = _mask_addresses(clean[:200])
+        if not _constraint_already_journaled(excerpt):
+            journal_append("user_constraint", excerpt=excerpt)
 
     # 1. 重复提交检测——批234：只在紧接着上一条输入时提醒。「模型慢导致的重复
     #    发送」是秒级到分钟级的事；隔了很久再说同一句话是有意的（长轮次之后的

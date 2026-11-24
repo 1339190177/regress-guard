@@ -64,6 +64,16 @@ def test_stop_entry_no_matcher():
         assert "matcher" not in e
 
 
+def test_risk_watch_matcher_covers_cron_tools():
+    """批237（评审 P1-6）：risk_watch 的 PostToolUse 条目含定时任务三工具——
+    定时任务的创建 / 修改 / 删除由此入账（此前全仓没有任何机器执行位）。"""
+    (entry,) = [e for e in _events()["PostToolUse"]
+                if any(str(h.get("command", "")).endswith(" risk_watch.py")
+                       for h in e["hooks"])]
+    assert set(entry["matcher"].split("|")) >= {
+        "Bash", "Edit", "Write", "CronCreate", "CronUpdate", "CronDelete"}
+
+
 def test_all_hooks_route_via_launcher():
     """批191 防倒退门：零 python3 直调，全部经 node launcher.js 路由。
 
