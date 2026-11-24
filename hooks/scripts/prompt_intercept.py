@@ -14,6 +14,7 @@ import os
 import json
 import re
 import tempfile
+import time
 
 # 考古地层（公理三）：用户纠正是最稀缺的化石（"自信地错"的唯一信号）
 _LIB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib")
@@ -47,8 +48,18 @@ PLAN_INTENT_RE = re.compile(
 MIN_REQUIREMENT_LEN = 15
 
 
+def _session_tag():
+    """会话标签（批234）：钩子进程带会话 env 时有值；没有则空串（退回按项目共用）。"""
+    import hashlib
+    sid = (os.environ.get("CLAUDE_SESSION_ID")
+           or os.environ.get("ZCODE_SESSION_ID") or "")
+    return hashlib.md5(sid.encode()).hexdigest()[:8] if sid else ""
+
+
 def _state_path():
-    """状态文件路径——按项目隔离（避免跨项目污染重复检测）。"""
+    """状态文件路径——按项目隔离（避免跨项目污染重复检测）；有会话号时再按会话
+    隔离（批234：同项目多会话共用一份状态，A 会话的输入会被当成 B 会话的
+    「上一条」——重复提交提醒与卡死计数都串台）。"""
     import hashlib
     project_dir = (
         os.environ.get("ZCODE_PROJECT_DIR")
@@ -56,7 +67,13 @@ def _state_path():
         or os.getcwd()
     )
     key = hashlib.md5(project_dir.encode()).hexdigest()[:8]
-    return os.path.join(tempfile.gettempdir(), f"regress-guard-last-prompt-{key}.txt")
+    return os.path.join(tempfile.gettempdir(),
+                        f"regress-guard-last-prompt-{key}{_tag_suffix()}.txt")
+
+
+def _tag_suffix():
+    tag = _session_tag()
+    return f"-{tag}" if tag else ""
 
 
 def load_last_prompt():
@@ -90,35 +107,66 @@ def save_prompt(text):
 # 用户连续无信息催促 = 当前路线无进展的信号。第 2 次即注入 scout 升级指令。
 
 PROD_THRESHOLD = 2
+# 批234：催促是相对进展而言的。「继续」也是用户对已完成一轮的放行语（2026-09-03、
+# 2026-11-23、2026-11-24 三次误报同一类）。上一条输入距今超过这个间隔，说明上一轮
+# 跑了很久（或用户离开了很久）——这条「继续」按放行处理、不计数；只有紧接着上一条
+# 输入的才算催促。代价：慢节奏的真卡死要多催一次才升级。
+PROD_RAPID_GAP_S = 600
+# 批234：重复提交提醒的间隔上限——同上，紧接着上一条输入才算「重复发送」。
+DUP_RAPID_GAP_S = 120
+
+# 授权 / 委派语：带实际指令，不是空催促（v1.29 起豁免；批234 由短语清单改为覆盖面
+# 更广的一条正则——清单式豁免每遇到一种新说法就漏一次）
+AUTONOMY_RE = re.compile(
+    r"自决策|自决|自主|你决定|你来定|你定|自己定|看着办|自行|自动做|直接做|放手"
+    r"|全权|不用问|别问|交给你|拿主意|随便")
+
 
 def _prod_count_path():
-    key = _state_path().replace("last-prompt", "prod-count")
-    return key
+    return _state_path().replace("last-prompt", "prod-count")
+
+def _prod_state():
+    """(计数, 上一条输入的时间戳)。读不到或旧格式（裸整数）返回 0 时间戳——
+    时间戳未知时不做间隔判断，按催促处理（旧语义）。"""
+    try:
+        parts = open(_prod_count_path(), encoding="utf-8").read().strip().split("|")
+        n = int(parts[0] or 0)
+        ts = float(parts[1]) if len(parts) > 1 and parts[1] else 0.0
+        return n, ts
+    except (IOError, OSError, ValueError):
+        return 0, 0.0
+
+def _norm_prompt(text):
+    return re.sub(r"[\s，。！？,.!?]", "", text).lower()
+
+
+def _is_continue_word(text):
+    """继续类短语（措辞判据）：归一化后 ≤12 字符、以继续类词开头、不含授权语。"""
+    t = _norm_prompt(text)
+    return (bool(t) and len(t) <= 12 and not AUTONOMY_RE.search(t)
+            and t.startswith(("继续", "接着", "go", "ok", "加油", "搞起", "弄完")))
+
 
 def is_content_free_prod(text):
-    """无信息催促：归一化后 ≤12 字符且以继续类词开头（覆盖"继续攻克，自决策"）。
-
-    授权词豁免（病例：2026-09-03 活体误判——"继续，自决策"是批准语不是空催促，
-    连续两次批准触发误报 scout 升级）：含授权/委派语义的短语带实际指令，不算无信息。
-    """
-    t = re.sub(r"[\s，。！？,.!?]", "", text).lower()
-    if not t or len(t) > 12:
+    """无信息催促：继续类短语，且紧接着上一条输入（间隔 < PROD_RAPID_GAP_S，或
+    上一条输入的时间未知）。"""
+    if not _is_continue_word(text):
         return False
-    if re.search(r"自决策|自决|你决定|自主决|自动做|直接做|放手做", t):
-        return False
-    return t.startswith(("继续", "接着", "go", "ok", "加油", "搞起", "弄完"))
+    _n, last_ts = _prod_state()
+    if last_ts and time.time() - last_ts >= PROD_RAPID_GAP_S:
+        return False  # 距上一条输入已久：放行语，不是催促
+    return True
 
 def bump_prod_count(is_prod):
-    """催促计数：prod 则 +1 并返回新值；实质输入则清零并返回 0。"""
+    """催促计数：prod 则 +1 并返回新值；实质输入则清零并返回 0。
+
+    批234：文件同时记这条输入的时间戳（「计数|时间戳」）——间隔判据的数据源。"""
     path = _prod_count_path()
-    try:
-        n = int(open(path, encoding="utf-8").read().strip() or 0)
-    except (IOError, ValueError):
-        n = 0
+    n, _ts = _prod_state()
     n = n + 1 if is_prod else 0
     try:
         with open(path, "w", encoding="utf-8") as f:
-            f.write(str(n))
+            f.write(f"{n}|{time.time():.3f}")
     except (IOError, OSError):
         pass
     return n
@@ -218,6 +266,7 @@ def analyze_prompt(text):
     # 去掉命令前缀
     clean = re.sub(r'^/\S+\s*', '', text).strip()
     reminders = []
+    prev_ts = _prod_state()[1]  # 上一条输入的时间（第 0 步会把它覆盖成本条的）
 
     # 0. 卡死自动触发（最高优先级，先于一切提醒）
     if is_content_free_prod(clean):
@@ -243,9 +292,14 @@ def analyze_prompt(text):
     if (CONSTRAINT_RE.search(clean) and CONSTRAINT_DIRECTION_RE.search(clean)):
         journal_append("user_constraint", excerpt=clean[:200])
 
-    # 1. 重复提交检测
+    # 1. 重复提交检测——批234：只在紧接着上一条输入时提醒。「模型慢导致的重复
+    #    发送」是秒级到分钟级的事；隔了很久再说同一句话是有意的（长轮次之后的
+    #    连续「继续」是放行），此时说「AI 已经在处理了」会让它真的不动。继续类
+    #    短语不在此列——它归卡死计数管。
     last = load_last_prompt()
-    if last and clean == last:
+    if (last and clean == last and prev_ts
+            and time.time() - prev_ts < DUP_RAPID_GAP_S
+            and not _is_continue_word(clean)):
         reminders.append(
             "⚠️ 这条需求和上一条完全相同——如果是在等待 AI 响应，"
             "可能是模型慢导致的重复发送。AI 已经在处理了。"

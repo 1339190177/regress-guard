@@ -129,19 +129,85 @@ def test_prod_second_time_triggers_scout(isolated_tmp):
     assert any("卡死检测" in r for r in rs)
 
 
-def test_approval_delegation_not_counted_as_prod():
-    """v1.29：授权语不算无信息催促（病例：连续"继续，自决策"误报卡死检测）。"""
-    import importlib.util as ilu
-    import os as _os
-    src = _os.path.join(_os.path.dirname(__file__), "..", "hooks", "scripts",
-                        "prompt_intercept.py")
-    spec = ilu.spec_from_file_location("pi_v129", src)
-    pi = ilu.module_from_spec(spec)
-    spec.loader.exec_module(pi)
-    assert pi.is_content_free_prod("继续，自决策") is False   # 授权语
-    assert pi.is_content_free_prod("继续，直接做") is False
+def test_approval_delegation_not_counted_as_prod(isolated_tmp, monkeypatch):
+    """v1.29：授权语不算无信息催促（病例：连续"继续，自决策"误报卡死检测）。
+    批234：豁免从短语清单改为覆盖面更广的一条正则——同型误报 2026-11-24 再发
+    （「继续，你有自主性」）。函数现在读间隔状态，夹具须隔离 /tmp。"""
+    for key in ("CLAUDE_SESSION_ID", "ZCODE_SESSION_ID"):
+        monkeypatch.delenv(key, raising=False)
+    pi = prompt_intercept
+    for text in ("继续，自决策", "继续，直接做", "继续，你有自主性", "继续，你定",
+                 "接着搞，看着办", "继续，不用问了", "ok，放手做"):
+        assert pi.is_content_free_prod(text) is False, text
     assert pi.is_content_free_prod("继续") is True            # 真空催促仍计
     assert pi.is_content_free_prod("go") is True
+    assert pi.is_content_free_prod("继续修复登录页的空指针崩溃") is False  # 有信息
+
+
+# ── 3b. 批234：催促是相对进展而言的——间隔与会话 ──
+
+def _backdate_last_prompt(minutes):
+    """把「上一条输入的时间戳」回拨——真实运行里它由每一条输入写入。"""
+    import time
+    n, _ts = prompt_intercept._prod_state()
+    with open(prompt_intercept._prod_count_path(), "w", encoding="utf-8") as f:
+        f.write(f"{n}|{time.time() - minutes * 60:.3f}")
+
+
+def test_release_after_long_turn_not_counted(isolated_tmp):
+    """批234：「继续」也是用户对已完成一轮的放行语（2026-11-23 / 11-24 两次误报）。
+    上一条输入距今已久——上一轮跑了很久，或用户离开了很久——不计为催促。"""
+    prompt_intercept.analyze_prompt("帮我把登录页的按钮改成蓝色，加个圆角")  # 实质输入
+    _backdate_last_prompt(minutes=40)
+    assert prompt_intercept.analyze_prompt("继续") == []
+    _backdate_last_prompt(minutes=40)
+    assert prompt_intercept.analyze_prompt("继续") == [], "长间隔的连续放行不累计"
+    # 紧接着的两次仍触发——真卡死的保护不丢
+    assert prompt_intercept.analyze_prompt("继续") == []
+    assert any("卡死检测" in r for r in prompt_intercept.analyze_prompt("继续"))
+
+
+def test_state_isolated_per_session(isolated_tmp, monkeypatch):
+    """批234：状态文件有会话号时按会话隔离。同项目共用时，A 会话说过的「继续」
+    会被当成 B 会话的「上一条」——重复提交提醒串台、卡死计数把 B 会话的第一次
+    「继续」算成第二次。"""
+    monkeypatch.setenv("CLAUDE_SESSION_ID", "sess-a")
+    assert prompt_intercept.analyze_prompt("继续") == []           # A 会话 n=1
+    monkeypatch.setenv("CLAUDE_SESSION_ID", "sess-b")
+    assert prompt_intercept.analyze_prompt("继续") == [], "B 会话的第一次：不接续计数、不算重复提交"
+    assert any("卡死检测" in r for r in prompt_intercept.analyze_prompt("继续"))  # B 自己的第二次
+    monkeypatch.setenv("CLAUDE_SESSION_ID", "sess-a")
+    assert any("卡死检测" in r for r in prompt_intercept.analyze_prompt("继续")), "A 的计数未被 B 清掉"
+
+
+def test_no_session_env_falls_back_to_project_state(isolated_tmp, monkeypatch):
+    """钩子进程没带会话号的环境：退回按项目共用状态（与改动前一致）。"""
+    for key in ("CLAUDE_SESSION_ID", "ZCODE_SESSION_ID"):
+        monkeypatch.delenv(key, raising=False)
+    a = prompt_intercept._state_path()
+    monkeypatch.setenv("CLAUDE_SESSION_ID", "sess-x")
+    b = prompt_intercept._state_path()
+    assert a != b and "sess-x" not in b, "文件名只放会话号哈希，不放原值"
+
+
+def test_duplicate_submit_reminder_only_when_rapid(isolated_tmp):
+    """批234：「这条需求和上一条完全相同，AI 已经在处理了」只在紧接着上一条时提醒
+    ——长轮次之后再说同一句放行语时，这句话会让模型真的不动。"""
+    ask = "帮我把登录页的按钮改成蓝色"
+    assert not any("完全相同" in r for r in prompt_intercept.analyze_prompt(ask))
+    assert any("完全相同" in r for r in prompt_intercept.analyze_prompt(ask)), "紧接着的重复要提醒"
+    _backdate_last_prompt(minutes=30)
+    assert not any("完全相同" in r for r in prompt_intercept.analyze_prompt(ask)), "隔了很久的同一句是有意的"
+
+
+def test_legacy_counter_file_readable(isolated_tmp, monkeypatch):
+    """旧格式（裸整数）的计数文件读得懂，按旧语义继续累计；回退版本时计数不丢。"""
+    for key in ("CLAUDE_SESSION_ID", "ZCODE_SESSION_ID"):
+        monkeypatch.delenv(key, raising=False)
+    with open(prompt_intercept._prod_count_path(), "w", encoding="utf-8") as f:
+        f.write("1")
+    assert prompt_intercept.is_content_free_prod("继续") is True
+    assert prompt_intercept.bump_prod_count(True) == 2
 
 
 # ─── v1.80（069）：UserPromptSubmit 治理上下文前置注入 ────────────────
