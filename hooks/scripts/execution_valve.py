@@ -6,8 +6,13 @@ LLM 的建议是概率猜测，不可逆执行是物理确定性动作——两�
 
   灾难级命令（mkfs / dd if= / force push / DROP/TRUNCATE / chmod -R 777 /
   项目外 rm -rf）默认 exit 2 阻断；
-  命令中显式含令牌 REGRESS_CONFIRM=YES 才放行——令牌必须由意图方亲手敲入，
-  AI 不得替用户默认携带。
+  命令在命令词位置显式含令牌 REGRESS_CONFIRM=YES 才放行——令牌必须由意图方
+  亲手敲入，AI 不得替用户默认携带。
+
+令牌账本（批235，评审 P1-1）：每次凭令牌放行落 journal 的 valve_token_used
+化石（解锁了哪些类别 / 是否本就不需要令牌 / 命令头），并以 PreToolUse
+additionalContext 当场回执。令牌是谁敲的阀管不了——先把账记起来。
+journal.py <项目> valve 看合计。
 
 关闭途径（显式、留痕）：
   - env REGRESS_VALVE=off（紧急，如 /regress-bypass 场景）
@@ -240,20 +245,32 @@ def _valve_disabled():
     return False
 
 
-def evaluate(command, project_dir=None):
-    """返回阻断原因列表（空=放行）。project_dir 缺省取 env/cwd。
+def token_used(command):
+    """命令是否在命令词位置携带令牌（批235，评审 P1-1）。
 
-    v1.90.1（107）载荷剥离：CATASTROPHIC 匹配跑在剥 heredoc 体+引号段后的
-    文本上——引号内是数据不是命令（活体 ×2：grep 模式串/落账文本里的危险词
-    被当真命令拆）。**解释器入口例外**：bash/sh -c、eval、ssh、xargs sh 段
-    保留原文扫描——复制脚本/CI 单串的手滑确实把真命令藏在引号里（顾问微修）。
-    RM_RF 检测在去引号文本、目标提取在原文（引号路径不丢）。威胁模型：阀防
-    误操作不防对抗（对抗面归门禁/信任表白名单）——但手滑藏引号属误操作，
-    故解释器入口不豁免。"""
-    if not command or TOKEN in command:
-        return []
-    if project_dir is None:
-        project_dir = _project_dir()
+    此前是「命令串里出现令牌字样」即全放：提交信息、echo、文档里提到令牌也算
+    携带，整条命令连同里面的真危险命令一起跳过检测。令牌是给命令设的环境
+    变量，只在命令词位置有意义——命令开头，或分隔符 / then / env / 另一条赋值
+    之后（真机 41 次使用全部在这些位置）。判在去引号文本上：引号内是数据；
+    解释器载荷（bash -c "…"）里的令牌不认——载荷会执行，照拦。"""
+    if not command or TOKEN not in command:
+        return False
+    try:
+        from boundary_guard import _strip_heredoc_bodies, _dequote
+        text = _dequote(_strip_heredoc_bodies(command))
+    except ImportError:
+        text = command
+    return bool(_TOKEN_POS_RE.search(text))
+
+
+# 令牌前面允许出现的东西：行首 / 命令分隔符 / 流程控制关键字 / env·sudo / 赋值串
+_TOKEN_POS_RE = re.compile(
+    r"(?:^|[;&|\n(]\s*|\b(?:then|do|else)\s+|\b(?:env|sudo)\s+|(?:\w+=\S*\s+)+)"
+    r"REGRESS_CONFIRM=YES(?=\s|$)")
+
+
+def _detect(command, project_dir):
+    """灾难级检测本体（不含令牌判定）。返回阻断原因列表（空=无命中）。"""
     reasons = []
     _INTERPRETER = re.compile(
         r'\b(?:bash|sh|zsh|dash|ksh)\s+-c\b|\beval\b|\bssh\b|\bxargs\s+'
@@ -308,9 +325,67 @@ def evaluate(command, project_dir=None):
                     if dangerous:
                         reasons.append(
                             f"项目外不可恢复删除: {label} 目标 "
-                            f"{', '.join(dangerous[:3])} ← 「{seg.strip()[:80]}」"
-                        )
+                    f"{', '.join(dangerous[:3])} ← 「{seg.strip()[:80]}」"
+                )
     return reasons
+
+
+def evaluate(command, project_dir=None):
+    """返回阻断原因列表（空=放行）。project_dir 缺省取 env/cwd。
+
+    v1.90.1（107）载荷剥离：CATASTROPHIC 匹配跑在剥 heredoc 体+引号段后的
+    文本上——引号内是数据不是命令（活体 ×2：grep 模式串/落账文本里的危险词
+    被当真命令拆）。**解释器入口例外**：bash/sh -c、eval、ssh、xargs sh 段
+    保留原文扫描——复制脚本/CI 单串的手滑确实把真命令藏在引号里（顾问微修）。
+    RM_RF 检测在去引号文本、目标提取在原文（引号路径不丢）。威胁模型：阀防
+    误操作不防对抗（对抗面归门禁/信任表白名单）——但手滑藏引号属误操作，
+    故解释器入口不豁免。
+
+    批235：令牌判定走 token_used（命令词位置），不再是子串。"""
+    if not command or token_used(command):
+        return []
+    if project_dir is None:
+        project_dir = _project_dir()
+    return _detect(command, project_dir)
+
+
+def _account_token(command, project_dir):
+    """凭令牌放行的入账与回执（批235，评审 P1-1）。
+
+    入账：valve_token_used 化石——解锁了哪些类别（去掉令牌重跑检测）、是否
+    本就不需要令牌（habitual）、命令头。回执：PreToolUse 的 additionalContext
+    当场送达主会话（提醒级的 Stop 检查在 ZCode 下到不了模型）——带了令牌却
+    不需要时明说，契约第 6 条「禁止习惯性携带」这才有人执行。
+
+    整段吞异常：阀的钩子条目带 onError:deny，这里抛出去等于全机的 Bash
+    被拦。入账是增强，放行才是主流程。"""
+    try:
+        labels = []
+        for reason in _detect(command.replace(TOKEN, ""), project_dir):
+            label = reason.split(" ← ", 1)[0]
+            if label not in labels:
+                labels.append(label)
+        habitual = not labels
+        try:
+            from journal import journal_append
+            journal_append("valve_token_used", start_dir=project_dir,
+                           labels=labels, habitual=habitual,
+                           head=command.strip()[:120])
+        except Exception:
+            pass
+        if habitual:
+            context = (
+                "regress-guard 执行阀：命令带了令牌 REGRESS_CONFIRM=YES，但本次并不"
+                "需要——没有命中任何灾难级类别。回归契约第 6 条：禁止习惯性携带，"
+                "下次不带。已入账（valve_token_used，habitual）。")
+        else:
+            context = ("regress-guard 执行阀：本次命令凭令牌放行（类别："
+                       + "、".join(labels) + "）。令牌使用已入账（valve_token_used）。")
+        print(json.dumps({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse", "additionalContext": context}},
+            ensure_ascii=False))
+    except Exception:
+        pass
 
 
 def _fail_closed(reason):
@@ -368,6 +443,10 @@ def main():
         sys.exit(0)
 
     if _valve_disabled():
+        sys.exit(0)
+
+    if token_used(command):
+        _account_token(command, _project_dir())  # 批235：入账与回执；异常不外抛
         sys.exit(0)
 
     reasons = evaluate(command)

@@ -60,6 +60,10 @@ python3 "<插件路径>/hooks/scripts/lib/history.py" .regress recall
 # 12. 拦截热力图（v1.62）：commit_blocked 按 reason 聚合频次——高频原因
 # 就是下一个该接召回的拦截点（v1.54 只挂3点，扩点看这里的数据）
 python3 "<插件路径>/hooks/scripts/lib/history.py" .regress heatmap
+
+# 13. 令牌账本（批235）：执行阀令牌用了几次、解锁了什么、多少次本不必带
+#     ——「禁止习惯性携带」有没有人遵守看这一行
+python3 "<插件路径>/hooks/scripts/lib/journal.py" . valve
 ```
 
 ## 输出格式
@@ -73,6 +77,7 @@ python3 "<插件路径>/hooks/scripts/lib/history.py" .regress heatmap
   钩子：健康 | ⚠️ <看门狗告警>
   僵尸：<无 | ⏰ 清单×n>
   盖章：门禁盖章 <h>/<done>（<pct>%）｜放行真跑测试 <r>/<n>（<pct>%）｜自称 <self>｜未跑 <unverified>
+  令牌：<total> 次（必要 <needed> / 习惯性携带 <habitual>）
 ```
 
 ## 解读要点

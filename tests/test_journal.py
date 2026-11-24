@@ -191,6 +191,31 @@ def test_advisor_adoption_empty(tmp_path):
     assert r["total"] == 0 and r["rate"] is None
 
 
+def test_valve_verb_summarises_token_ledger(tmp_path):
+    """批235（评审 P1-1）：执行阀令牌账本——合计、必要与习惯性携带、按类别。
+    此前令牌使用零入账：全机 41 次使用只能从 risk_watch 的化石里反推。"""
+    proj = _adoption_proj(tmp_path, [
+        {"kind": "valve_token_used", "session": "sess-a", "labels": ["强推覆盖远端"],
+         "habitual": False, "ts": "2026-11-24T10:00:00"},
+        {"kind": "valve_token_used", "session": "sess-b", "labels": [],
+         "habitual": True, "ts": "2026-11-24T10:05:00"},
+        {"kind": "valve_token_used", "session": "sess-b", "labels": [],
+         "habitual": True, "ts": "2026-11-24T10:10:00"},
+        {"kind": "valve_token_used", "session": "sess-b", "labels": ["删库 DROP/TRUNCATE"],
+         "habitual": False, "ts": "2026-11-24T10:20:00"},
+        {"kind": "risk_action", "session": "sess-c"},  # 不相干的化石不入账
+    ])
+    r = subprocess.run(
+        [sys.executable, os.path.join(LIB, "lib", "journal.py"), proj, "valve"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10)
+    assert r.returncode == 0, r.stderr
+    got = json.loads(r.stdout)
+    assert got["total"] == 4 and got["needed"] == 2 and got["habitual"] == 2
+    assert got["by_label"] == {"强推覆盖远端": 1, "删库 DROP/TRUNCATE": 1}
+    assert got["top_sessions"] == {"sess-b": 3, "sess-a": 1}
+    assert got["first"] == "2026-11-24T10:00:00" and got["last"] == "2026-11-24T10:20:00"
+
+
 def test_journal_stats_fields(tmp_path):
     """B6 测量仪器：字段齐全，空账本不炸。"""
     import sys as _sys

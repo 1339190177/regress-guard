@@ -187,6 +187,22 @@ def advisor_adoption(project_dir):
             "by": dict(by)}
 
 
+def valve_token_summary(project_dir):
+    """执行阀令牌账本（批235，评审 P1-1）。valve_token_used 化石按类别计数，
+    单列「习惯性携带」——带了令牌但命令并不需要（未命中任何灾难级类别）。"""
+    from collections import Counter
+    evs = [e for e in load_journal(project_dir)
+           if e.get("kind") == "valve_token_used"]
+    labels = Counter(str(label) for e in evs for label in (e.get("labels") or []))
+    sessions = Counter(str(e.get("session") or "")[:8] for e in evs)
+    habitual = sum(1 for e in evs if e.get("habitual"))
+    return {"total": len(evs), "needed": len(evs) - habitual, "habitual": habitual,
+            "by_label": dict(labels.most_common()),
+            "top_sessions": dict(sessions.most_common(3)),
+            "first": evs[0].get("ts") if evs else None,
+            "last": evs[-1].get("ts") if evs else None}
+
+
 if __name__ == "__main__":
     import sys
     _d = sys.argv[1] if len(sys.argv) > 1 else os.getcwd()
@@ -231,5 +247,8 @@ if __name__ == "__main__":
         print(json.dumps(journal_stats(_d), ensure_ascii=False, indent=2))
     elif _cmd == "adoption":
         print(json.dumps(advisor_adoption(_d), ensure_ascii=False, indent=2))
+    elif _cmd == "valve":
+        # 批235：执行阀令牌账本——合计 / 必要与习惯性携带 / 按类别 / 前三会话
+        print(json.dumps(valve_token_summary(_d), ensure_ascii=False, indent=2))
     else:
         print(json.dumps(journal_digest(_d), ensure_ascii=False, indent=2))

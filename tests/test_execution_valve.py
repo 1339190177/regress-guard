@@ -5,6 +5,8 @@ import os
 import json
 import subprocess
 
+import pytest
+
 LIB = os.path.join(os.path.dirname(__file__), "..", "hooks", "scripts")
 sys.path.insert(0, os.path.abspath(LIB))
 
@@ -353,3 +355,107 @@ def test_win_dialect_judgment_unit():
         assert not _target_dangerous(t, proj, tmp), f"{t} 应放行"
     for t in bad:
         assert _target_dangerous(t, proj, tmp), f"{t} 应拦"
+
+
+# ─── 批235（评审 P1-1 观测部分）：令牌使用入账 + 命令词位置 ───
+
+def _token_project(tmp_path):
+    proj = tmp_path / "proj"
+    (proj / ".regress").mkdir(parents=True)
+    return proj
+
+
+def _run_valve_full(command, proj):
+    env = dict(os.environ)
+    env.pop("CLAUDE_PROJECT_DIR", None)
+    env.pop("ZCODE_PROJECT_DIR", None)
+    env["CLAUDE_PROJECT_DIR"] = str(proj)
+    env["REGRESS_JOURNAL"] = "on"
+    return subprocess.run(
+        [sys.executable, VALVE],
+        input=json.dumps({"tool_name": "Bash", "tool_input": {"command": command}}),
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        env=env, timeout=10)
+
+
+def _fossils(proj, kind):
+    path = proj / ".regress" / "journal" / "events.jsonl"
+    if not path.exists():
+        return []
+    return [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines()
+            if ln.strip() and json.loads(ln).get("kind") == kind]
+
+
+def test_token_use_is_journaled_with_labels(tmp_path):
+    """凭令牌放行：落 valve_token_used（带解锁的类别）、回执点名类别。"""
+    proj = _token_project(tmp_path)
+    r = _run_valve_full(f"{TOKEN} git push --force origin main", proj)
+    assert r.returncode == 0, r.stderr
+    out = json.loads(r.stdout)["hookSpecificOutput"]
+    assert out["hookEventName"] == "PreToolUse"
+    assert "强推覆盖远端" in out["additionalContext"] and "已入账" in out["additionalContext"]
+    (f,) = _fossils(proj, "valve_token_used")
+    assert f["labels"] == ["强推覆盖远端"] and f["habitual"] is False
+    assert f["head"].startswith(TOKEN) and f["session"]
+
+
+def test_habitual_token_is_flagged(tmp_path):
+    """带了令牌但命令并不需要（未命中任何灾难级类别）→ habitual，回执明说。
+    真机标本：某每日巡检会话 22 次带令牌清夹具目录。"""
+    proj = _token_project(tmp_path)
+    r = _run_valve_full(f"{TOKEN} rm -rf node_modules", proj)
+    assert r.returncode == 0
+    context = json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"]
+    assert "并不需要" in context and "习惯性携带" in context
+    (f,) = _fossils(proj, "valve_token_used")
+    assert f["labels"] == [] and f["habitual"] is True
+
+
+def test_token_only_counts_at_command_position():
+    """正向=真机 41 次使用出现过的位置；反向=提到令牌不等于携带，该拦照拦。
+    旧行为是命令串子串即全放：提交信息里提到令牌，同一条命令里的 mkfs 也放行。"""
+    for cmd in (f"{TOKEN} mkfs /dev/sda1",
+                f"cd /x && {TOKEN} git push --force",
+                f"W=/x; {TOKEN} rm -rf /usr/local/share",
+                f"PG=pg; {TOKEN} git push --force",
+                f"echo hi | {TOKEN} git push --force",
+                f"if true; then {TOKEN} mkfs /dev/sda1; fi",
+                f"env {TOKEN} mkfs /dev/sda1",
+                f"W=/x {TOKEN} mkfs /dev/sda1"):
+        assert not evaluate(cmd, PROJ), f"命令词位置的令牌应被认作携带: {cmd}"
+    for cmd in (f'git commit -m "文档提到 {TOKEN} 前缀" && mkfs /dev/sda1',
+                f'echo "{TOKEN}" && mkfs /dev/sda1',
+                f"echo x{TOKEN} && mkfs /dev/sda1",
+                f"bash -c \"{TOKEN} mkfs /dev/sda1\""):
+        assert evaluate(cmd, PROJ), f"提到令牌不等于携带，该拦: {cmd}"
+
+
+def test_no_token_no_fossil(tmp_path):
+    proj = _token_project(tmp_path)
+    r = _run_valve_full("mkfs /dev/sda1", proj)
+    assert r.returncode == 2 and r.stdout.strip() == ""
+    r = _run_valve_full("npm test", proj)
+    assert r.returncode == 0 and r.stdout.strip() == ""
+    assert _fossils(proj, "valve_token_used") == []
+
+
+def test_accounting_failure_never_blocks(tmp_path, monkeypatch):
+    """阀的钩子条目带 onError:deny——入账里抛异常若外泄，等于全机的 Bash 被拦。"""
+    import importlib.util as ilu
+    import io
+    import journal
+    proj = _token_project(tmp_path)
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(proj))
+    monkeypatch.delenv("ZCODE_PROJECT_DIR", raising=False)
+
+    def boom(*a, **k):
+        raise RuntimeError("ledger down")
+    monkeypatch.setattr(journal, "journal_append", boom)
+    spec = ilu.spec_from_file_location("ev_acct", VALVE)
+    m = ilu.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(
+        {"tool_name": "Bash", "tool_input": {"command": f"{TOKEN} mkfs /dev/sda1"}})))
+    with pytest.raises(SystemExit) as e:
+        m.main()
+    assert e.value.code == 0

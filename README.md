@@ -108,6 +108,11 @@ changes until you `/regress-init`). Once a manifest is active:
   you: edit `~/.zcode/cli/config.json`, set that hook's `onError` back to
   `allow`, then restore it. Sessions already running keep the hook config
   they started with; a reinstall takes effect for new sessions.
+- The execution valve's confirm token (`REGRESS_CONFIRM=YES`) is
+  self-issued, so every token-carrying command is **journaled**
+  (`valve_token_used`: which irreversible classes it unlocked, or that the
+  token was not needed at all) and acknowledged to the model on the spot.
+  The token only counts at command-word position, outside quotes.
 
 Note on `RG_*` env switches: hooks registered via `launcher.js` run in a
 **sanitized environment** (v1.69) — `RG_*`/`WECOM_*`/`GIT_*` variables set
@@ -176,7 +181,7 @@ MIT. Third-party: none at runtime (stdlib only).
 
 **实况（由 gen_reference.py 生成，勿手改本区）**
 
-- 命令：16 个 · hook 注册：12 个事件条目 · 测试函数：1149 个
+- 命令：16 个 · hook 注册：12 个事件条目 · 测试函数：1155 个
 
 | 命令 | 说明 |
 |---|---|
