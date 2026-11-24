@@ -247,6 +247,38 @@ def _dequote(seg):
     return re.sub(r'"[^"]*"', '""', seg)
 
 
+# 命令词位置之前允许出现的包装词：它们自己不是写操作，其后的第一个词才是命令
+_CMD_WRAPPERS = {"sudo", "doas", "env", "time", "nohup", "exec", "command", "builtin",
+                 "xargs", "eval", "then", "do", "else", "!", "{", "exec"}
+_CMD_SEPARATORS = {";", "|", "||", "&", "&&", "(", "{", "`"}
+
+
+def _verb_is_command_word(dq, start):
+    """dq[start:] 的动词是不是命令词（批244，评审 P1-7）。
+
+    命令词位置：段首；分隔符之后；命令替换与反引号之内；sudo、env、time、xargs、
+    find -exec、eval、bash -c 这类包装词（连同它们的选项与环境赋值）之后。
+    docker rm、npm rm、git rm 里的 rm 前面是别的命令词——那是子命令，不是在写
+    项目里的同名文件（真实项目 T 为此立过「先清理后收尾」的顺序规则）。
+    判法：把动词之前的文本按分隔符切开取最后一段，从右往左剥掉包装词、选项、
+    环境赋值；剥空了就是命令词位置，剩下别的词就不是。"""
+    before = dq[:start].rstrip()
+    if not before:
+        return True
+    for sep in (";", "|", "&", "(", "{", "`"):
+        before = before.replace(sep, " ; ")
+    toks = before.split()
+    while toks:
+        last = toks[-1]
+        if last in _CMD_SEPARATORS:
+            return True
+        if last in _CMD_WRAPPERS or re.fullmatch(r"-\S+|\w+=\S*|\w+!", last):
+            toks.pop()
+            continue
+        return False        # 前面是别的命令词（docker / npm / git / echo …）
+    return True
+
+
 def _seg_write_targets(seg):
     """单段命令的高置信写目标（原始字符串）。
 
@@ -277,9 +309,14 @@ def _seg_write_targets(seg):
     for m in re.finditer(r">{1,2}\s*\"([^\"]+)\"", seg):
         targets.add(m.group(1))
     for m in re.finditer(
-            r'(?:^|[;|&\s])(rm|rmdir|mv|cp|tee|truncate|touch|install|shred)\s+([^;|&\n]+)',
+            r'(?:^|[;|&\s`(])(rm|rmdir|mv|cp|tee|truncate|touch|install|shred)\s+([^;|&\n]+)',
             dq):
         name, rest = m.group(1), m.group(2)
+        if not _verb_is_command_word(dq, m.start(1)):
+            # 批244（评审 P1-7）：动词只在命令词位置才算写操作——docker rm 容器名、
+            # npm rm 包名、git rm --cached 路径是别人的子命令，不是在写项目里的
+            # 同名文件（真实项目 T 为此立过收尾顺序规则）。
+            continue
         if name == "install" and re.search(
                 r'(?:\bpip3?|\s-m\s+pip)$', dq[:m.start(1)].rstrip()):
             # 批165（163 活体）：pip/pip3/python -m pip 的 install 包名不是

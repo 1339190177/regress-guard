@@ -875,3 +875,58 @@ def test_multilayer_sibling_root_not_unioned(tmp_path):
     _write_layer_manifest(sibling, "S1", ["src/other/x.ts"])
     assert run_guard(outer, outer / "src/auth/login.ts").returncode == 0
     assert run_guard(outer, outer / "src/other/x.ts").returncode == 2
+
+
+# ─── v2.8.41（批244）：写目标动词只在命令词位置才算 ─────────────────────
+# 标本（2026-11-24 实测，评审 P1-7）：「docker rm 容器名」「npm rm 包名」
+# 「git rm --cached 路径」都被当成在写项目内的同名文件，进而触发越界拦截——
+# 真实项目 T 为此立过「先清理后收尾」的顺序规则。
+
+def _targets(cmd):
+    sys.path.insert(0, os.path.join(GUARD, "..", "scripts"))
+    import importlib.util as ilu
+    spec = ilu.spec_from_file_location(f"bg-cw-{abs(hash(cmd))}", GUARD)
+    m = ilu.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return sorted(m.extract_write_targets(cmd, "/home/someone/proj"))
+
+
+def test_subcommand_rm_is_not_a_write_target():
+    """docker、npm、git 的子命令里的 rm/mv/cp 不是在写项目里的文件。"""
+    for cmd in ("docker rm mycontainer", "sudo docker rm c1 c2", "npm rm pkg",
+                "pnpm rm pkg", "yarn remove pkg", "git rm -r --cached x",
+                "git rm --cached path/to/file.py", "git mv a b", "docker cp a b",
+                "kubectl delete pod x", "grep rm file", "echo rm something",
+                "git checkout -- rm"):
+        assert _targets(cmd) == [], (cmd, _targets(cmd))
+
+
+def test_rm_at_command_word_position_still_extracted():
+    """rm 本身，以及 sudo、env、time、xargs、管道、分隔符之后的 rm 与 mv，照常提取。"""
+    assert _targets("rm -rf build") == ["/home/someone/proj/build"]
+    assert _targets("rm file.txt") == ["/home/someone/proj/file.txt"]
+    assert _targets("sudo rm -rf /etc/x") == ["/etc/x"]
+    assert _targets("doas rm -f /etc/y") == ["/etc/y"]
+    assert _targets("env FOO=1 rm -f a") == ["/home/someone/proj/a"]
+    assert _targets("cd d && rm -rf out") == ["/home/someone/proj/d/out"]
+    assert _targets("echo hi; rm a b") == ["/home/someone/proj/a", "/home/someone/proj/b"]
+    assert _targets("mv a b") == ["/home/someone/proj/b"]
+    assert _targets("sudo mv a b") == ["/home/someone/proj/b"]
+    assert _targets("cat x | sudo tee out.txt") == ["/home/someone/proj/out.txt"]
+    assert _targets("time rm -rf z") == ["/home/someone/proj/z"]
+    assert _targets("nohup rm -rf w") == ["/home/someone/proj/w"]
+    # 包装词自己不在命令词位置时不算：echo sudo 后面的 rm 不是 rm
+    assert _targets("echo sudo rm x") == []
+
+
+def test_rm_inside_subshell_eval_exec_is_extracted():
+    """命令替换与反引号里的 rm 照常提取；eval、bash -c、find -exec 形态不产生幻影目标。"""
+    got = _targets("$(rm -rf cache)")
+    assert got and all("cache" in t for t in got), got
+    got = _targets("echo `rm -rf tmp`")
+    assert got and all("tmp" in t for t in got), got
+    # eval / bash -c 的载荷在去引号时置空（引号内是数据）：不提取，也不产生幻影目标
+    assert _targets("eval 'rm -rf x'") == []
+    assert _targets("bash -c 'rm -rf y'") == []
+    # find -exec 的目标是 {}：不确定就不编
+    assert _targets("find . -name x -exec rm -rf {} +") == []

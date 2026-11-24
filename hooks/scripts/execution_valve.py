@@ -28,7 +28,10 @@ import sys
 import os
 import re
 import json
+import hashlib
 import tempfile
+import time
+import subprocess
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 LIB_DIR = os.path.join(SCRIPT_DIR, "lib")
@@ -83,6 +86,81 @@ _PS_RM_VALUE_PARAMS = ("-filter", "-include", "-exclude",
                        "-stream", "-credential")
 
 _SEGMENT_SPLIT = re.compile(r"&&|\|\||;|\n")
+
+# ─── 批244（评审 P1-2）：工作树级不可逆命令 ──────────────────────────
+# 阀此前只认磁盘级与强推类的灾难；最常发生的不可逆是把没提交的活弄丢——
+# 「git reset --hard」「git clean -fdx」「git stash drop」「curl 地址 | sh」
+# 四条的判定全是放行（2026-11-24 实测）。
+# 按仓库状态决定要不要令牌：干净的仓库里 reset --hard 无物可丢，拦它只是仪式；
+# 有东西可丢才拦。与「rm -rf 项目内放行」对称。
+#   无条件：丢的或执行的东西本身就在（贮藏、远程脚本），不看状态
+#   有未提交改动：reset --hard、整树的 checkout / restore
+#   有未跟踪文件：git clean 带 f
+# 状态查不了（不是 git 仓、git 损坏、超时）= 状态未知：新增类别按要令牌处理，
+# 拦截说明里写明查不了；既有类别不依赖这次探测。
+WT_ALWAYS = [
+    ("丢弃贮藏 git stash drop/clear", re.compile(r"\bgit\s+stash\s+(?:drop|clear)\b")),
+    ("远程脚本直接执行",
+     re.compile(r"\b(?:curl|wget)\b[^|\n]*\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b")),
+]
+WT_DIRTY = [
+    ("丢弃未提交改动 git reset --hard", re.compile(r"\bgit\s+reset\b[^|;&\n]*\s--hard\b")),
+    ("丢弃未提交改动 git checkout/restore 整树",
+     re.compile(r"\bgit\s+(?:checkout\s+(?:--\s+)?\.|restore\s+\.)\s*$")),
+]
+WT_UNTRACKED = [
+    # 演练（-n 或 --dry-run）不删东西：旗标串里带 n 的整条不算
+    ("删除未跟踪文件 git clean -f",
+     re.compile(r"\bgit\s+clean\b(?![^|;&\n]*\s-\w*n\w*)(?![^|;&\n]*--dry-run\b)"
+                r"[^|;&\n]*(?:\s-\w*f\w*|\s--force\b)")),
+]
+_WT_UNKNOWN_NOTE = "（仓库状态查不了——不是 git 仓、git 损坏或超时；状态未知按可能有东西可丢处理）"
+_WT_STATE_CACHE = {}
+
+
+def _worktree_state(project_dir, force=False):
+    """仓库有没有未提交的活：{"tracked_dirty", "untracked", "known"}。
+    一次阀运行只探测一次。任何失败都 known=False，不抛——阀的钩子带 deny，
+    这里抛出去等于全机 Bash 被拦。"""
+    key = os.path.abspath(project_dir)
+    if not force and key in _WT_STATE_CACHE:
+        return _WT_STATE_CACHE[key]
+    state = {"tracked_dirty": False, "untracked": False, "known": False}
+    try:
+        proc = subprocess.run(["git", "-C", key, "status", "--porcelain"],
+                              capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=5)
+        if proc.returncode == 0:
+            lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+            state["untracked"] = any(ln.startswith("??") for ln in lines)
+            state["tracked_dirty"] = any(not ln.startswith("??") for ln in lines)
+            state["known"] = True
+    except Exception:
+        pass
+    _WT_STATE_CACHE[key] = state
+    return state
+
+
+def _worktree_reasons(probe, project_dir):
+    """工作树级不可逆类的阻断原因。probe 是去引号后的命令段。"""
+    reasons = []
+    for label, pat in WT_ALWAYS:
+        if pat.search(probe):
+            reasons.append(f"{label} ← 「{probe.strip()[:80]}」")
+    hit_dirty = any(pat.search(probe) for _label, pat in WT_DIRTY)
+    hit_untracked = any(pat.search(probe) for _label, pat in WT_UNTRACKED)
+    if not (hit_dirty or hit_untracked):
+        return reasons
+    state = _worktree_state(project_dir)
+    for label, pat in WT_DIRTY:
+        if pat.search(probe) and (not state["known"] or state["tracked_dirty"]):
+            reasons.append(f"{label}{'' if state['known'] else _WT_UNKNOWN_NOTE}"
+                           f" ← 「{probe.strip()[:80]}」")
+    for label, pat in WT_UNTRACKED:
+        if pat.search(probe) and (not state["known"] or state["untracked"]):
+            reasons.append(f"{label}{'' if state['known'] else _WT_UNKNOWN_NOTE}"
+                           f" ← 「{probe.strip()[:80]}」")
+    return reasons
 
 
 def _project_dir():
@@ -325,8 +403,10 @@ def _detect(command, project_dir):
                     if dangerous:
                         reasons.append(
                             f"项目外不可恢复删除: {label} 目标 "
-                    f"{', '.join(dangerous[:3])} ← 「{seg.strip()[:80]}」"
-                )
+                            f"{', '.join(dangerous[:3])} ← 「{seg.strip()[:80]}」"
+                        )
+        # 批244：工作树级不可逆类（判定在去引号文本；非解释器段）
+        reasons.extend(_worktree_reasons(probe, project_dir))
     return reasons
 
 
@@ -388,6 +468,189 @@ def _account_token(command, project_dir):
         pass
 
 
+# ─── 批244（评审 P1-1 余项）：终端一次性授权 ─────────────────────────
+# 令牌是自报的——模型自己敲 REGRESS_CONFIRM=YES 就能过，「令牌必须由意图方亲手敲入」
+# 这句话没有机器对应物。授权给人一条比「自己敲令牌」更省事的路，并且带出处：
+#
+#   人在自己的终端里：python3 execution_valve.py grant '<命令全文>'
+#   → 登记（命令全文指纹、绑定当时 git 的顶层目录、30 分钟、单次）→ 落地层
+#   → 阀遇到全文相同、同一仓库、未用未过期的命令时核销放行，落账并回执
+#
+# 只能从终端来（顾问预审的方向性否决）：原设想是在对话里说「授权执行 某命令」——
+# 入口事件分不清人敲的、定时任务模板、粘贴内容，「整句独占」只是格式巧合不是机制。
+# 所以登记要求标准输入或输出至少一个是终端（代理的 Bash 工具不满足）；代理经
+# Bash 工具运行授权命令时阀直接拒绝，令牌也解不开。两道都是提高门槛，不是
+# 密码学意义上的保证——能伪造终端或改了文件名就绕得过，那时落账里的出处会假。
+GRANT_TTL_S = 30 * 60
+_GRANT_FILE = "valve-grants.json"
+# 代理经 Bash 工具运行授权命令的形态：文件名之后、不跨管道与分隔符的几个参数里出现
+# 裸词 grant（或 revoke）。不跨管道——「cat 文件 | grep grant」只是在读它。
+_GRANT_CLI_RE = re.compile(
+    r"execution_valve\.py['\"]?(?:\s+(?![|;&\n`])\S+){0,4}?\s+(?:grant|revoke)(?=\s|$)")
+_GRANT_COMPOUND_RE = re.compile(
+    r"(?:^|\s)(?:cd|pushd|popd)\s|&&|[;|&$\n`<>]|\$\(")
+_GRANT_TTL = time.monotonic
+
+
+def _fingerprint(command):
+    return hashlib.sha256(" ".join(str(command).split()).encode("utf-8")).hexdigest()
+
+
+def _regress_dir(start_dir):
+    d = os.path.abspath(start_dir)
+    for _ in range(10):
+        if os.path.isdir(os.path.join(d, ".regress")):
+            return d
+        parent = os.path.dirname(d)
+        if parent == d:
+            break
+        d = parent
+    return None
+
+
+def _grants_path(start_dir):
+    base = _regress_dir(start_dir)
+    return os.path.join(base, ".regress", _GRANT_FILE) if base else None
+
+
+def _repo_identity(cwd):
+    """授权绑定的仓库身份：git 顶层目录；不是 git 仓就用目录本身。查不到返回空。"""
+    try:
+        proc = subprocess.run(["git", "-C", os.path.abspath(cwd), "rev-parse", "--show-toplevel"],
+                              capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=5)
+        if proc.returncode == 0 and proc.stdout.strip():
+            return os.path.realpath(proc.stdout.strip())
+    except Exception:
+        pass
+    return ""
+
+
+def _load_grants(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def _save_grants(path, grants):
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(grants, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        return False
+
+
+def _now_iso():
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime())
+
+
+def _iso_ts(value):
+    try:
+        return time.mktime(time.strptime(str(value), "%Y-%m-%dT%H:%M:%S"))
+    except (ValueError, TypeError, OverflowError):
+        return 0.0
+
+
+def grant(command, cwd, tty_ok, ttl_s=GRANT_TTL_S, start_dir=None):
+    """登记一条授权。返回 (是否成功, 给人看的一句话)。"""
+    if not tty_ok:
+        return False, ("拒绝登记：授权只能从人的终端来——标准输入与标准输出都不是终端。"
+                       "代理不能给自己登记授权。")
+    command = str(command or "").strip()
+    if not command or "\n" in command:
+        return False, "拒绝登记：授权需要一条单行命令全文。"
+    if _GRANT_COMPOUND_RE.search(command):
+        return False, ("拒绝登记：授权只认一条简单命令——带 cd、管道、命令串接、命令替换的不接受"
+                       "（授权绑定仓库，换了目录就不知道它在哪里跑）。")
+    base = _regress_dir(start_dir or cwd)
+    path = _grants_path(start_dir or cwd)
+    if not base:
+        return False, "拒绝登记：当前目录及其上级没有接入治理（没有 .regress）。"
+    grants = _load_grants(path)
+    now = time.time()
+    grants = [g for g in grants if not g.get("used")
+              and _iso_ts(g.get("expires_at")) > now]
+    entry = {"fp": _fingerprint(command), "head": command[:120],
+             "repo": _repo_identity(cwd), "created_at": _now_iso(),
+             "expires_at": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(now + ttl_s)),
+             "used": False, "source": "terminal"}
+    grants.append(entry)
+    if not _save_grants(path, grants):
+        return False, "拒绝登记：授权记录写不进盘。"
+    try:
+        from journal import journal_append
+        journal_append("valve_grant", start_dir=base, head=entry["head"],
+                       repo=entry["repo"], expires_at=entry["expires_at"], source="terminal")
+    except Exception:
+        pass
+    return True, (f"已登记授权：{entry['head']}\n"
+                  f"  有效到 {entry['expires_at']}，单次，绑定仓库 {entry['repo'] or '（非 git 仓：登记时的目录）'}\n"
+                  "  阀遇到原样的这条命令时放行一次并落账；改一个字、换仓库、过期或用过即失效。")
+
+
+def _redeem_grant(command, project_dir):
+    """命令是否命中一条活的授权。命中则核销（单次）、落账、回执；返回是否放行。
+    任何失败都返回 False——授权是增强，出问题回到令牌这条路。"""
+    path = _grants_path(project_dir)
+    if not path:
+        return False
+    try:
+        fp = _fingerprint(command)
+        grants = _load_grants(path)
+        now = time.time()
+        repo = _repo_identity(project_dir)
+        hit = None
+        for g in grants:
+            if (g.get("fp") == fp and not g.get("used")
+                    and _iso_ts(g.get("expires_at")) > now
+                    and g.get("repo") == repo):
+                hit = g
+                break
+        if not hit:
+            return False
+        hit["used"] = True
+        hit["used_at"] = _now_iso()
+        _save_grants(path, grants)
+        try:
+            from journal import journal_append
+            labels = [r.split(" ← ", 1)[0] for r in _detect(command, project_dir)]
+            journal_append("valve_token_used", start_dir=_regress_dir(project_dir) or project_dir,
+                           labels=labels, habitual=not labels, head=command.strip()[:120],
+                           granted_by="human_terminal")
+        except Exception:
+            pass
+        print(json.dumps({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "additionalContext": "regress-guard 执行阀：本次命令凭人在终端登记的一次性授权放行"
+                                 "（登记于 " + str(hit.get("created_at")) + "）。授权已核销，"
+                                 "使用已入账（valve_token_used，granted_by=human_terminal）。"}},
+            ensure_ascii=False))
+        return True
+    except Exception:
+        return False
+
+
+def _grant_cli(argv):
+    """终端侧授权命令：execution_valve.py grant '<命令全文>'。"""
+    import argparse
+    ap = argparse.ArgumentParser(prog="execution_valve.py", add_help=True,
+                                 description="执行阀的一次性授权（只能从人的终端运行）")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    g = sub.add_parser("grant", help="为一条命令全文登记 30 分钟单次授权")
+    g.add_argument("command", help="命令全文（单行、不带 cd 或管道）")
+    a = ap.parse_args(argv)
+    tty_ok = sys.stdin.isatty() or sys.stdout.isatty()
+    ok, msg = grant(a.command, os.getcwd(), tty_ok)
+    print(msg)
+    return 0 if ok else 2
+
+
 def _fail_closed(reason):
     """fail-closed（批135，P0-1c 全量收口）：载荷契约破坏/内部异常一律拦。
 
@@ -445,8 +708,22 @@ def main():
     if _valve_disabled():
         sys.exit(0)
 
+    # 批244：代理经 Bash 工具运行授权命令 = 给自己登记授权——直接拒绝，令牌也解不开
+    # （先于令牌判定）。授权只能从人的终端来。
+    if _GRANT_CLI_RE.search(command):
+        print(
+            "REGRESS-GUARD 执行阀：⛔ 拒绝——代理不能给自己登记授权。\n\n"
+            "授权是人为某一条具体命令点的一次头，只能由人在自己的终端里运行：\n"
+            "  python3 <插件路径>/hooks/scripts/execution_valve.py grant '<命令全文>'\n"
+            "（30 分钟有效、单次、绑定仓库）。经 Bash 工具运行授权命令一律被拦，带令牌也一样。",
+            file=sys.stderr)
+        sys.exit(2)
+
     if token_used(command):
         _account_token(command, _project_dir())  # 批235：入账与回执；异常不外抛
+        sys.exit(0)
+
+    if _redeem_grant(command, _project_dir()):   # 批244：终端一次性授权
         sys.exit(0)
 
     reasons = evaluate(command)
@@ -457,11 +734,13 @@ def main():
         "REGRESS-GUARD 执行阀（公理四：不听猜测，只看令牌）：\n"
         "以下操作物理不可逆，AI 的任何理由都属概率猜测，不能作为执行依据：\n"
         + "\n".join(f"  💣 {r}" for r in reasons) +
-        "\n\n拆弹方式（二选一）：\n"
+        "\n\n拆弹方式（三选一）：\n"
         f"  1. 确认真的要做：在命令前显式加令牌 {TOKEN}，例如：\n"
         f"       {TOKEN} <原命令>\n"
         "     （令牌必须是人类或你基于人类明确授权敲入的，禁止习惯性携带）\n"
-        "  2. 改用可恢复路径：git 可恢复的项目内清理不用令牌；"
+        "  2. 请人在自己的终端里为这一条命令登记一次性授权（30 分钟、单次、绑定仓库）：\n"
+        "       python3 <插件路径>/hooks/scripts/execution_valve.py grant '<原命令>'\n"
+        "  3. 改用可恢复路径：git 可恢复的项目内清理不用令牌；"
         "数据先备份再操作\n\n"
         "关闭阀门（留痕）：.regress/config.json 设 \"execution_valve\": false，"
         "或环境变量 REGRESS_VALVE=off",
@@ -472,6 +751,8 @@ def main():
 
 if __name__ == "__main__":
     try:
+        if len(sys.argv) > 1 and sys.argv[1] in ("grant", "-h", "--help"):
+            sys.exit(_grant_cli(sys.argv[1:]))
         main()
     except SystemExit:
         raise

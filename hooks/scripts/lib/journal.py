@@ -36,7 +36,7 @@ CORE_KINDS = frozenset((
     "signal_demoted", "signal_revived", "red_proof", "cron_change", "valve_token_used",
     "agent_dispatch", "note", "decision", "bugfix", "case_closed", "specimen",
     "ops_note", "dsh_health", "frontier_scan", "critic_findings", "critic_rebuttal",
-    "experiment_result", "stop_continue", "risk", "audit",
+    "experiment_result", "stop_continue", "risk", "audit", "valve_grant",
 ))
 
 

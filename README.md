@@ -165,6 +165,15 @@ changes until you `/regress-init`). Once a manifest is active:
   excerpt (anything that mentions credentials is dropped whole), journal
   event names must look like identifiers, and a bug-fix commit that stages
   no test gets a nudge on record — not a block.
+- **The valve also guards uncommitted work**: `git reset --hard` and
+  whole-tree checkout/restore need the token only when tracked files have
+  uncommitted changes, `git clean -f` only when untracked files exist, and
+  `git stash drop/clear` or `curl … | sh` always do. To pass exactly one
+  such command, a human can register a one-shot grant from their own
+  terminal (`execution_valve.py grant '<command>'`: 30 minutes, single use,
+  bound to the repo); an agent trying to run that grant command through
+  the Bash tool is refused, token or not. `docker rm`, `npm rm` and
+  `git rm` are no longer mistaken for writes to project files.
 
 Note on `RG_*` env switches: hooks registered via `launcher.js` run in a
 **sanitized environment** (v1.69) — `RG_*`/`WECOM_*`/`GIT_*` variables set
@@ -233,7 +242,7 @@ MIT. Third-party: none at runtime (stdlib only).
 
 **实况（由 gen_reference.py 生成，勿手改本区）**
 
-- 命令：16 个 · hook 注册：12 个事件条目 · 测试函数：1287 个
+- 命令：16 个 · hook 注册：12 个事件条目 · 测试函数：1301 个
 
 | 命令 | 说明 |
 |---|---|

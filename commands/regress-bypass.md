@@ -60,6 +60,22 @@ python3 "<插件路径>/hooks/scripts/lib/bypass.py" . close
 
 已到期未还账的窗口会在轮末被点名；`/regress-stats` 有窗口台账一行。
 
+## 与执行阀的分工（v2.8.41，批244）
+
+- `/regress-bypass` 放开的是**提交门禁**（一段时间内的提交不再做回归校验）。
+- **执行阀**管的是不可逆命令，bypass 窗口解不开它（`REGRESS_VALVE=off` 是另一个显式开关）。
+  阀现在还认工作树级的不可逆：有未提交改动时的 `git reset --hard` 与整树 checkout/restore、
+  有未跟踪文件时的 `git clean -f`、任何时刻的 `git stash drop/clear` 与 `curl 地址 | sh`。
+- 要放行其中一条：命令前加令牌 `REGRESS_CONFIRM=YES`，或**请人在自己的终端里**为这一条命令登记
+  一次性授权（30 分钟、单次、绑定仓库）：
+
+```bash
+python3 <插件路径>/hooks/scripts/execution_valve.py grant '<命令全文>'
+```
+
+  授权只能从人的终端登记（要求标准输入或输出是终端）；代理经 Bash 工具运行授权命令会被阀
+  直接拒绝，带令牌也一样。授权只认全文、只认同一个仓库；带 cd、管道、命令串接的不接受。
+
 ## 审计
 
 窗口内每次放行：`.regress/bypass.log` 追加一行 `<时间> | bypass commit by <用户>`；
