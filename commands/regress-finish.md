@@ -167,3 +167,6 @@ python3 "<插件路径>/hooks/scripts/lib/notify.py" . progress --title "⏳ 清
 - 清单已是 done/completed → 报告"已收尾"，只输出债务/漂移检查
 - 测试全绿但用户不在场 → 报告就绪状态并停，不代答 open 的处置
 - 小改动收不了尾（无清单）→ 提示下次走 /regress-quick 或先 /regress-plan
+- done 之后审查或合并又返修（v2.8.48 批251）→ 不手翻 status、不开窗：
+  `python3 "<插件路径>/hooks/scripts/lib/plan_approve.py" <清单> --reopen --reason "<为什么返修>"`
+  （done→in-progress；边界随之恢复并归本会话；返修完成重新走本命令收尾，门禁重新盖章）

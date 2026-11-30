@@ -2,7 +2,10 @@
 import sys
 import json
 import os
+import shutil
 import subprocess
+
+import pytest
 
 sys.path.insert(0, os.path.abspath(os.path.join(
     os.path.dirname(__file__), "..", "hooks", "scripts", "lib")))
@@ -930,3 +933,252 @@ def test_rm_inside_subshell_eval_exec_is_extracted():
     assert _targets("bash -c 'rm -rf y'") == []
     # find -exec 的目标是 {}：不确定就不编
     assert _targets("find . -name x -exec rm -rf {} +") == []
+
+
+# ── 批251：任务边界只管产品代码 + 无单时刻把话说对 + 拦截入地层 ──────────
+
+needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="需要 git")
+
+
+def _git(proj, *args):
+    subprocess.run(["git", "-C", str(proj), *args], check=True,
+                   capture_output=True, text=True, encoding="utf-8")
+
+
+def make_git_project(tmp_path, status="in-progress", ignore=".local/\nnode_modules/\n"):
+    """批251：豁免判定要问 git，所以夹具必须是真 git 仓；src 两个文件已提交；配了禁改区。"""
+    proj = make_project(tmp_path, status=status)
+    (proj / "src" / "auth" / "login.ts").write_text("a\n", encoding="utf-8")
+    (proj / "src" / "other" / "db.ts").write_text("b\n", encoding="utf-8")
+    _git(proj, "init", "-q")
+    (proj / ".gitignore").write_text(ignore, encoding="utf-8")
+    _git(proj, "add", ".gitignore", "src")
+    _git(proj, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init")
+    _set_config(proj, {"boundary": {"forbidden": ["legacy/**"]}})
+    return proj
+
+
+def _put(proj, rel, text="x\n"):
+    p = proj / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text, encoding="utf-8")
+    return p
+
+
+JOURNAL_ON = {"REGRESS_JOURNAL": "on"}
+
+
+def _rg(proj, path, **kw):
+    """批251 用例默认开地层：conftest 为了保护别的测试把地层全局关了。"""
+    kw["extra_env"] = {**JOURNAL_ON, **kw.get("extra_env", {})}
+    return run_guard(proj, path, **kw)
+
+
+def run_bash(proj, cmd, **kw):
+    return _rg(proj, "", tool="Bash", payload={"tool_input": {"command": cmd}}, **kw)
+
+
+def _journal(proj):
+    p = proj / ".regress" / "journal" / "events.jsonl"
+    if not p.exists():
+        return []
+    return [json.loads(ln) for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+
+@needs_git
+def test_ignored_local_artifact_is_not_boundary(tmp_path):
+    """被 git 忽略的本地产物（PR 合并后留存的走查截图）不进任务边界：放行，留一行豁免。
+    真仓 T 为同一动作反复开过 5–7 个 bypass 窗。"""
+    proj = make_git_project(tmp_path)
+    _put(proj, ".local/ui-evidence/a.png")
+    r = _rg(proj, proj / ".local" / "ui-evidence" / "a.png")
+    assert r.returncode == 0, r.stderr
+    assert [(e["kind"], e["rule"], e["target"], e["tool"]) for e in _journal(proj)] == [
+        ("boundary_exempt", "ignored", ".local/ui-evidence/a.png", "Edit")]
+    r = run_bash(proj, "cp src/auth/login.ts .local/ui-evidence/b.png")
+    assert r.returncode == 0, r.stderr
+    assert _journal(proj)[-1]["target"] == ".local/ui-evidence/b.png"
+
+
+@needs_git
+@pytest.mark.parametrize("rel,ignore", [
+    ("node_modules/pkg/index.js", "node_modules/\n"),
+    (".env.local", ".env*\n"),
+    ("config/live-media.local.env", "config/*.local.env\n"),
+    ("vendor/lib.js", "vendor/\n"),
+    (".git/config", ""),
+])
+def test_code_dependency_and_env_paths_are_not_local_artifacts(tmp_path, rel, ignore):
+    """被忽略但不是本地产物：依赖、第三方、env（真仓 T 的 config/live-media.local.env 是
+    真实直播参数）、.git——照拦。"""
+    proj = make_git_project(tmp_path, ignore=ignore)
+    if rel != ".git/config":
+        _put(proj, rel)
+    r = _rg(proj, proj / rel)
+    assert r.returncode == 2, r.stderr
+    assert "开发边界拦截" in r.stderr
+
+
+@needs_git
+def test_tracked_file_matching_ignore_rule_is_still_blocked(tmp_path):
+    """已跟踪文件即使命中忽略规则也不算本地产物（git 的定义：被跟踪的文件不受忽略规则管）。"""
+    proj = make_git_project(tmp_path)
+    # 规则加在提交之后：先写规则的话 git add 会跳过它，文件就真没被跟踪
+    (proj / ".gitignore").write_text(".local/\nsrc/other/\n", encoding="utf-8")
+    r = _rg(proj, proj / "src" / "other" / "db.ts")
+    assert r.returncode == 2
+    assert [(e["cls"], e["tkind"]) for e in _journal(proj)] == [("out_of_boundary", "已跟踪")]
+
+
+@needs_git
+def test_ignored_path_claimed_by_other_session_manifest_is_still_protected(tmp_path):
+    """豁免只挂在「没有清单认领」的分支：被他会话清单声明的被忽略路径照旧按跨会话拦。"""
+    proj = make_git_project(tmp_path)
+    _put(proj, ".local/owned.ts")
+    (proj / ".regress" / "manifests" / "R2.md").write_text(
+        MANIFEST_TMPL.format(mid="R2", status="in-progress", boundary="").replace(
+            "status: in-progress", "status: in-progress\nsession: sess-other").replace(
+            'file: "src/auth/login.ts"', 'file: ".local/owned.ts"'), encoding="utf-8")
+    r = _rg(proj, proj / ".local" / "owned.ts", payload={"session_id": "sess-me"})
+    assert r.returncode == 2
+    assert "跨会话" in r.stderr
+    assert [(e["kind"], e["cls"]) for e in _journal(proj)] == [("boundary_blocked", "cross_session")]
+
+
+@needs_git
+def test_forbidden_zone_wins_over_local_artifact(tmp_path):
+    """禁改区先于豁免（deny 先于 allow）。"""
+    proj = make_git_project(tmp_path)
+    _set_config(proj, {"boundary": {"forbidden": ["legacy/**", ".local/**"]}})
+    _put(proj, ".local/ui-evidence/a.png")
+    r = _rg(proj, proj / ".local" / "ui-evidence" / "a.png")
+    assert r.returncode == 2
+    assert "禁改区" in r.stderr
+    assert _journal(proj)[0]["cls"] == "forbidden"
+
+
+@needs_git
+def test_symlink_from_ignored_dir_to_tracked_file_is_not_exempt(tmp_path):
+    """经被忽略目录里的符号链接写已跟踪文件：按真实路径判，照拦。"""
+    proj = make_git_project(tmp_path)
+    (proj / ".local").mkdir()
+    try:
+        os.symlink(proj / "src" / "other" / "db.ts", proj / ".local" / "link.ts")
+    except (OSError, NotImplementedError):
+        pytest.skip("此平台建不了符号链接")
+    r = _rg(proj, proj / ".local" / "link.ts")
+    assert r.returncode == 2
+    assert [(e["tkind"], e["target"]) for e in _journal(proj)] == [("已跟踪", "src/other/db.ts")]
+
+
+@needs_git
+def test_local_artifacts_can_be_switched_off_by_config(tmp_path):
+    proj = make_git_project(tmp_path)
+    _set_config(proj, {"boundary": {"forbidden": ["legacy/**"], "local_artifacts": False}})
+    _put(proj, ".local/ui-evidence/a.png")
+    assert _rg(proj, proj / ".local" / "ui-evidence" / "a.png").returncode == 2
+
+
+@needs_git
+def test_local_artifact_check_without_git_falls_back_to_old_behavior(tmp_path):
+    """git 不在：判不出被忽略，按不豁免处理——判决同批251 之前，类别如实记「未知」。"""
+    proj = make_git_project(tmp_path)
+    _put(proj, ".local/ui-evidence/a.png")
+    r = _rg(proj, proj / ".local" / "ui-evidence" / "a.png", extra_env={"PATH": ""})
+    assert r.returncode == 2
+    assert [(e["cls"], e["tkind"]) for e in _journal(proj)] == [("out_of_boundary", "未知")]
+
+
+@needs_git
+def test_target_kinds_are_recorded(tmp_path):
+    """地层行里的目标类别给传感器分拣：已跟踪 / 被忽略 / 未跟踪 / 新文件 / 项目外。"""
+    proj = make_git_project(tmp_path)
+    _put(proj, "junkdir/big.bin")
+    cases = [("Edit", proj / "src" / "other" / "db.ts", "已跟踪"),
+             ("Edit", proj / "node_modules" / "pkg" / "index.js", "被忽略"),
+             ("Bash", "rm -rf junkdir", "未跟踪"),
+             ("Edit", proj / "src" / "new.ts", "新文件"),
+             ("Edit", tmp_path / "elsewhere" / "x.ts", "项目外")]
+    got = []
+    for tool, target, _kind in cases:
+        r = run_bash(proj, target) if tool == "Bash" else _rg(proj, target)
+        assert r.returncode == 2, (target, r.stderr)
+        got.append(_journal(proj)[-1]["tkind"])
+    assert got == [kind for _t, _p, kind in cases]
+
+
+def test_no_manifest_with_forbidden_zone_blocks_with_honest_message(tmp_path):
+    """配了禁改区 + 没有活跃清单：判决不变（继续拦——提交门禁对无清单的提交照常放行，
+    这里是唯一挡着无单可改的那道），消息说实话并给出路。旧文案列着一个空的清单名单
+    （真仓 T 的人类明令删杂物被拦后开窗）。"""
+    proj = make_project(tmp_path, status="done")
+    _set_config(proj, {"boundary": {"forbidden": ["legacy/**"]}})
+    r = _rg(proj, proj / "src" / "other" / "db.ts")
+    assert r.returncode == 2
+    assert "当前无活跃清单" in r.stderr and "--reopen" in r.stderr
+    assert "boundary.include" in r.stderr and "/regress-plan" in r.stderr
+    assert "不在任何活跃清单（）" not in r.stderr
+    assert [(e["cls"], e["tkind"]) for e in _journal(proj)] == [("no_manifest", "新文件")]
+
+
+def test_no_manifest_with_forbidden_zone_still_blocks_unclassifiable_paths(tmp_path):
+    """非 git 仓判不出「被忽略」：无单时刻照拦（判决同批251 之前），不猜。"""
+    proj = make_project(tmp_path, status="done")
+    _set_config(proj, {"boundary": {"forbidden": ["legacy/**"]}})
+    _put(proj, ".local/ui-evidence/a.png")
+    assert _rg(proj, proj / ".local" / "ui-evidence" / "a.png").returncode == 2
+
+
+def test_blocks_are_journaled_and_passes_are_not(tmp_path):
+    """拦截入地层（类别 + 目标）；放行不留行。"""
+    proj = make_project(tmp_path)
+    r = _rg(proj, proj / "src" / "other" / "db.ts")
+    assert r.returncode == 2
+    assert [(e["kind"], e["cls"], e["target"], e["active"]) for e in _journal(proj)] == [
+        ("boundary_blocked", "out_of_boundary", "src/other/db.ts", 1)]
+    assert _rg(proj, proj / "src" / "auth" / "login.ts").returncode == 0
+    assert len(_journal(proj)) == 1
+
+
+def test_each_block_branch_is_journaled_with_its_class(tmp_path):
+    """禁改区 / 待批准 / 受阻 / 越界 四个分支各记各的类别。"""
+    proj = make_project(tmp_path, status="planning")
+    (proj / "legacy").mkdir()
+    _set_config(proj, {"boundary": {"forbidden": ["legacy/**"]}})
+    assert _rg(proj, proj / "legacy" / "old.ts").returncode == 2
+    assert _rg(proj, proj / "src" / "auth" / "login.ts").returncode == 2
+    assert _rg(proj, proj / "src" / "other" / "db.ts").returncode == 2
+    assert [e["cls"] for e in _journal(proj)] == ["forbidden", "planning", "out_of_boundary"]
+    mf = proj / ".regress" / "manifests" / "R1.md"
+    mf.write_text(mf.read_text(encoding="utf-8").replace(
+        "status: planning", 'status: blocked\nblocked:\n  reason: "r"\n  need: "n"'),
+        encoding="utf-8")
+    assert _rg(proj, proj / "src" / "auth" / "login.ts").returncode == 2
+    assert _journal(proj)[-1]["cls"] == "task_blocked"
+
+
+def test_journal_off_keeps_verdicts_and_writes_nothing(tmp_path):
+    proj = make_project(tmp_path)
+    assert _rg(proj, proj / "src" / "other" / "db.ts",
+                     extra_env={"REGRESS_JOURNAL": "off"}).returncode == 2
+    assert _journal(proj) == []
+
+
+def test_journal_failure_never_changes_the_verdict(tmp_path):
+    """地层写不成（journal 路径被普通文件占住）：拦截照拦、放行照放，不抛异常。"""
+    proj = make_project(tmp_path)
+    (proj / ".regress" / "journal").write_text("占位", encoding="utf-8")
+    r = _rg(proj, proj / "src" / "other" / "db.ts")
+    assert r.returncode == 2 and "开发边界拦截" in r.stderr
+    assert _rg(proj, proj / "src" / "auth" / "login.ts").returncode == 0
+
+
+def test_fail_closed_block_is_journaled(tmp_path):
+    proj = make_project(tmp_path)
+    env = {k: v for k, v in os.environ.items() if k != "ZCODE_PROJECT_DIR"}
+    env["CLAUDE_PROJECT_DIR"] = str(proj)
+    env["REGRESS_JOURNAL"] = "on"
+    r = subprocess.run([sys.executable, GUARD], input="not json", capture_output=True,
+                       text=True, encoding="utf-8", errors="replace", env=env, timeout=10)
+    assert r.returncode == 2
+    assert [(e["kind"], e["cls"]) for e in _journal(proj)] == [("boundary_blocked", "fail_closed")]

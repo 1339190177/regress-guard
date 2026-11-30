@@ -15,8 +15,8 @@ import pytest
 LIB = os.path.join(os.path.dirname(__file__), "..", "hooks", "scripts", "lib")
 sys.path.insert(0, LIB)
 
-from history import (BYPASS_BUCKETS, ROUTES, aifriendly, design_feed, escalations,  # noqa: E402
-                     format_aifriendly, format_design_feed, format_escalations)
+from history import (BLOCK_CLASSES, BYPASS_BUCKETS, ROUTES, aifriendly, design_feed,  # noqa: E402
+                     escalations, format_aifriendly, format_design_feed, format_escalations)
 
 NOW = datetime(2026, 11, 30, 20, 0, 0)
 
@@ -186,17 +186,22 @@ def test_bypass_reasons_deduped_and_bucketed(project):
 
 
 def test_bucket_keywords_cover_the_observed_families(project):
-    """桶的关键词取自真实标本的五类理由，每类一条独立样本：让号、共享注册表、
-    收口后被拦、人类临时令、取证。"""
+    """桶的关键词取自真实标本的理由，每类一条独立样本：让号、残留清单、done 后返修、
+    共享注册表、收口后被拦、人类临时令、取证。批251 把两类生命周期摩擦从「共享冲突」
+    和「收口后」里捞出来（真仓 T 逐条重分后生命周期类约 17/44，旧桶只报了 11）。"""
     _, rdir = project
     live = [_window("w1", 5, "迁移 118 让号到 121 并解与 dev 的冲突"),
-            _window("w2", 5, "向共享 append-only 账本 decisions.md 追加一条决策"),
-            _window("w3", 5, "残留清单的 PR#457 已并入 dev，属收口遗漏的误报"),
-            _window("w4", 5, "人类令开窗口验收：本分支隔离验收栈"),
-            _window("w5", 5, "走查脚本两处 role 漂移，需要探针看真实 DOM")]
+            _window("w2", 5, "需在踩坑账本追加三条：残留清单的 PR#454 已并入 dev，属收口遗漏误报"),
+            _window("w3", 5, "PR#483 清单已 done 后并入 origin/dev 解两处冲突"),
+            _window("w4", 5, "向共享 append-only 账本 decisions.md 追加一条决策"),
+            _window("w5", 5, "PR#308 已合并，自清作业树之前把走查取证挪到留档目录"),
+            _window("w6", 5, "人类令开窗口验收：本分支隔离验收栈"),
+            _window("w7", 5, "走查脚本两处 role 漂移，需要探针看真实 DOM"),
+            _window("w8", 5, "登记行与在途单的插入位不同，并入取并集")]
     _write_history(rdir, live=live)
     buckets = aifriendly(rdir, now=NOW)["s3"]["buckets"]
-    assert buckets == {"让号": 1, "共享冲突": 1, "收口后": 1, "人类临时令": 1, "取证": 1}
+    assert buckets == {"让号": 1, "残留清单": 1, "done 后返修": 1, "共享冲突": 1,
+                       "收口后": 1, "人类临时令": 1, "取证": 1, "其他": 1}
 
 
 # ── S2 协调热点 ─────────────────────────────────────────────────────────
@@ -482,15 +487,69 @@ def test_escalations_low_threshold_is_only_for_concurrency(project):
 
 
 def test_route_table_keys_all_exist():
-    """路由表的键不许写错：拦截原因必须在门禁登记表里，理由桶必须在分桶表里；
-    对不上的键归「人看」。"""
+    """路由表的键不许写错：拦截原因必须在门禁登记表里，理由桶必须在分桶表里，
+    边界拦截类别必须在守卫的类别表里；对不上的键归「人看」。"""
     from gate_registry import GATES
-    from history import route_for
+    from history import BLOCK_CLASSES, route_for
     bucket_names = {name for name, _keys in BYPASS_BUCKETS} | {"其他"}
     for keys, _route in ROUTES:
         for key in keys:
-            assert key in GATES or key in bucket_names, key
+            assert key in GATES or key in bucket_names or key in BLOCK_CLASSES, key
     assert route_for("不存在的键") == "人看"
+
+
+# ─── 批251：边界守卫的拦截与豁免入地层 ───────────────────────────────────
+
+def _block(cls, target, tkind="已跟踪", days_ago=2):
+    return {"ts": _ts(days_ago), "kind": "boundary_blocked", "cls": cls,
+            "target": target, "tkind": tkind, "tool": "Edit", "active": 2}
+
+
+def test_boundary_trace_counts_blocks_and_exempts_in_window(project):
+    """S3 多一段：窗口内的边界拦截按类别计数、列被拦最多的目标，豁免放行按规则计数；
+    窗口外的不算；别的种类不混进来。"""
+    _, rdir = project
+    _journal(rdir, [_block("out_of_boundary", "src/a.ts"), _block("out_of_boundary", "src/a.ts"),
+                    _block("no_manifest", "src/b.ts", "新文件"),
+                    _block("forbidden", "legacy/x.ts", days_ago=40),
+                    {"ts": _ts(1), "kind": "boundary_exempt", "rule": "ignored",
+                     "target": ".local/ui-evidence/a.png", "tool": "Bash", "active": 2},
+                    {"ts": _ts(3), "kind": "note", "note": "无关"}])
+    d = aifriendly(rdir, now=NOW)
+    assert d["s3"]["trace"] == {
+        "n": 3, "n_exempt": 1,
+        "by_cls": {"out_of_boundary": 2, "no_manifest": 1},
+        "by_kind": {"已跟踪": 2, "新文件": 1},
+        "exempts": {"ignored": 1},
+        "top": [("src/a.ts", 2), ("src/b.ts", 1)],
+    }
+    text = format_aifriendly(d)
+    assert "边界拦截 3 次（越界 2／无单 1）｜豁免放行 1 次（被忽略 1）" in text
+    assert "· 被拦 2 次 src/a.ts" in text
+
+
+def test_boundary_trace_says_so_when_history_predates_it(project):
+    """本批之前守卫只打印不入地层——没有记录时照实说，不印一个像结论的 0。"""
+    _, rdir = project
+    _journal(rdir, [{"ts": _ts(2), "kind": "note", "note": "x"}])
+    text = format_aifriendly(aifriendly(rdir, now=NOW))
+    assert "边界拦截：窗口内无记录（v2.8.48 起拦截才入地层，此前只打印）" in text
+
+
+def test_escalations_list_recurring_block_classes(project):
+    """同一类边界拦截够三次就进升格候选并带路由；不够的不列。"""
+    _, rdir = project
+    _journal(rdir, [_block("no_manifest", f"src/{i}.ts") for i in range(3)]
+             + [_block("forbidden", "legacy/x.ts")])
+    assert _rows(escalations(rdir, now=NOW)) == [
+        ("边界拦截", "no_manifest", 3, "立单：/regress-plan；上一单的返修用 --reopen")]
+
+
+def test_block_classes_match_guard_source():
+    """传感器认的拦截类别必须等于守卫源码里实际写下的 cls 值——两边漂了当场红。"""
+    import re
+    src = (Path(LIB).parent / "boundary_guard.py").read_text(encoding="utf-8")
+    assert set(re.findall(r'cls="([a-z_]+)"', src)) == set(BLOCK_CLASSES)
 
 
 def test_design_feed_lists_hot_and_big_files_of_this_manifest(project):

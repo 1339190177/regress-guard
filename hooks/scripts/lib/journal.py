@@ -37,6 +37,7 @@ CORE_KINDS = frozenset((
     "agent_dispatch", "note", "decision", "bugfix", "case_closed", "specimen",
     "ops_note", "dsh_health", "frontier_scan", "critic_findings", "critic_rebuttal",
     "experiment_result", "stop_continue", "risk", "audit", "valve_grant",
+    "boundary_blocked", "boundary_exempt", "task_reopened",
 ))
 
 

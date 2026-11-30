@@ -1534,12 +1534,24 @@ def slo_summary(regress_dir):
 # 已经记下的事，只是没人归类。只聚合不判断：不出总分、不拦任何东西。
 BYPASS_BUCKETS = (
     ("让号", ("让号", "被占", "占用", "撞号")),
+    # 批251：两类生命周期摩擦此前被关键词埋进「共享冲突」（「残留清单…账本…收口遗漏」），
+    # 排在前面才捞得出来——真仓 T 逐条重分后生命周期类约 17/44，桶只报了 11。
+    ("残留清单", ("残留清单", "收口遗漏")),
+    ("done 后返修", ("done 后", "已 done", "翻回")),
     ("共享冲突", ("共享", "注册表", "同文件", "他会话", "并行会话", "同时声明",
                "声明重叠", "加行", "账本", "冲突")),
-    ("收口后", ("收口", "残留", "自清", "作业树", "已合并", "并入", "留档")),
+    # 「并入」移出：它是合并态的常用词（「并入取并集」是协调不是收口），曾把协调窗分进来
+    ("收口后", ("收口", "残留", "自清", "作业树", "已合并", "留档", "留证", "留存", "迁存")),
     ("人类临时令", ("人类令", "人类会话", "人类批准", "人类授权", "领航")),
     ("取证", ("取证", "走查", "探针", "调研", "截图", "证据")),
 )
+# 边界守卫入地层的拦截类别（boundary_guard.py 各拦截分支的 cls 值；对账用例钉两边一致）
+BLOCK_CLASSES = ("forbidden", "cross_session", "task_blocked", "planning",
+                 "out_of_boundary", "no_manifest", "fail_closed")
+BLOCK_CLASS_LABELS = {"forbidden": "禁改区", "cross_session": "跨会话",
+                      "task_blocked": "受阻清单", "planning": "待批准",
+                      "out_of_boundary": "越界", "no_manifest": "无单",
+                      "fail_closed": "守卫故障"}
 HOT_FILE_MIN = 3            # 窗口内被这么多张清单声明的文件算协调热点（只标注）
 CONTROL_MIN_EVALS = 20      # 末次开火之后门禁至少评估这么多次，才敢说「静默」
 CONTROL_MIN_DAYS = 3        # 且末次开火至少隔了这么多天——高频项目半天就能攒满评估数
@@ -1566,6 +1578,40 @@ def _bypass_bucket(reason):
         if any(k in reason for k in keys):
             return name
     return "其他"
+
+
+def _journal_kinds(regress_dir, kinds, cutoff):
+    """地层里窗口内的指定种类事件（ts 不早于 cutoff）；坏行跳过，没有地层返回空。"""
+    out = []
+    try:
+        with open(os.path.join(regress_dir, "journal", "events.jsonl"),
+                  encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                if (isinstance(e, dict) and e.get("kind") in kinds
+                        and str(e.get("ts") or "") >= cutoff):
+                    out.append(e)
+    except OSError:
+        return []
+    return out
+
+
+def _boundary_trace(regress_dir, cutoff):
+    """批251：边界守卫的拦截与豁免。v2.8.48 起才入地层——之前的拦截只打印，没有行。"""
+    from collections import Counter
+    blocks = _journal_kinds(regress_dir, {"boundary_blocked"}, cutoff)
+    exempts = _journal_kinds(regress_dir, {"boundary_exempt"}, cutoff)
+    top = Counter(str(e.get("target") or "") for e in blocks if e.get("target"))
+    return {
+        "n": len(blocks), "n_exempt": len(exempts),
+        "by_cls": dict(Counter(str(e.get("cls") or "?") for e in blocks)),
+        "by_kind": dict(Counter(str(e.get("tkind") or "?") for e in blocks)),
+        "exempts": dict(Counter(str(e.get("rule") or "?") for e in exempts)),
+        "top": top.most_common(3),
+    }
 
 
 def _count_lines(path):
@@ -1807,7 +1853,8 @@ def aifriendly(regress_dir, days=30, now=None):
                "hot": hot_rows[:8], "hot_all": hot_rows,
                "coord": buckets["让号"] + buckets["共享冲突"]},
         "s3": {"windows": len(windows), "dup": dup, "blank": blank,
-               "buckets": dict(buckets), "compound": reasons.get("compound_stage_commit", 0)},
+               "buckets": dict(buckets), "compound": reasons.get("compound_stage_commit", 0),
+               "trace": _boundary_trace(regress_dir, cutoff)},
         "s4": knowledge,
         "s5": sizes[:10],
         "control": control,
@@ -1867,8 +1914,22 @@ def format_aifriendly(data):
     lines.append(f"  S3 治理错配：bypass 窗口 {s3['windows']} 个（同文重复 {s3['dup']} 条已合并，"
                  f"未填原因 {s3['blank']} 个）—— {parts}"
                  f"｜compound_stage_commit {s3['compound']} 次")
-    lines.append("     ↳ 路由：形式类占比高 → 前馈（机器补写）；收口后被拦、临时令无单 → "
-                 "清单 cleanup 段 / 事后立单")
+    # 批251：边界守卫的拦截与豁免——走窗是结果，拦截才是原因；此前传感器对守卫是盲的
+    trace = s3["trace"]
+    if trace["n"] or trace["n_exempt"]:
+        cls_part = "／".join(
+            f"{BLOCK_CLASS_LABELS.get(k, k)} {v}"
+            for k, v in sorted(trace["by_cls"].items(), key=lambda kv: -kv[1]))
+        line = f"     边界拦截 {trace['n']} 次（{cls_part or '无'}）"
+        if trace["exempts"]:
+            line += f"｜豁免放行 {trace['n_exempt']} 次（被忽略 {sum(trace['exempts'].values())}）"
+        lines.append(line)
+        for target, n in trace["top"]:
+            lines.append(f"       · 被拦 {n} 次 {target}")
+    else:
+        lines.append("     边界拦截：窗口内无记录（v2.8.48 起拦截才入地层，此前只打印）")
+    lines.append("     ↳ 路由：形式类占比高 → 前馈（机器补写）；无单被拦多 → 立单或 --reopen；"
+                 "收口后被拦、临时令无单 → 清单 cleanup 段 / 事后立单")
     head = f"  S4 知识层预算：decisions.md {_kb(s4['decisions_bytes'])}/{s4['decisions_entries']} 条"
     if s4["decisions_bytes"] and s4["decisions_bytes"] > BIG_LEDGER_BYTES:
         head += " ⚠️ 读不完"
@@ -1935,8 +1996,12 @@ ROUTES = (
     (("cross_session_clash", "共享冲突"),
      "改形：中央注册表改分区式登记（每特性一文件，glob 发现）"),
     (("让号",), "改形：序号类产物用时间戳加随机命名，不用递增整数"),
-    (("收口后",), "改形：清单加 cleanup 段，收口动作在 done 之前有单可依"),
-    (("人类临时令",), "轻量立单通道（待人裁）"),
+    (("残留清单",), "收口：PR 并入即收口清单（流程位，项目方定）"),
+    (("done 后返修",), "机器位：plan_approve --reopen（v2.8.48 起）"),
+    (("收口后",), "改形：收口动作在 done 之前有单可依；留存取证写被忽略目录已不进边界"
+     "（v2.8.48）"),
+    (("人类临时令",), "被忽略的本地产物已不进边界（v2.8.48）；改已跟踪文件先立单"),
+    (("no_manifest",), "立单：/regress-plan；上一单的返修用 --reopen"),
 )
 HOT_ROUTE = "设计取舍：加行式还是分区式"
 
@@ -1966,6 +2031,11 @@ def escalations(regress_dir, days=30, now=None):
         if n >= FEED_MIN_BUCKET:
             rows.append({"kind": "bypass 理由", "key": bucket, "n": n,
                          "last": "", "route": route_for(bucket)})
+    # 批251：边界守卫的拦截类别——同一类拦够三次，就是该给它机器位的信号
+    for cls, n in sorted(data["s3"]["trace"]["by_cls"].items(), key=lambda kv: -kv[1]):
+        if n >= FEED_MIN_BUCKET:
+            rows.append({"kind": "边界拦截", "key": cls, "n": n, "last": "",
+                         "route": route_for(cls)})
     for rel, n in data["s2"]["hot"]:
         if n >= ESCALATE_HOT_MANIFESTS:
             rows.append({"kind": "协调热点", "key": rel, "n": n, "last": "", "route": HOT_ROUTE})

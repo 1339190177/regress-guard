@@ -768,3 +768,78 @@ def test_provisional_push_body_carries_decisions(tmp_path):
     assert body.startswith("备注\n判据段")
     assert "要不要改接口 → 不改" in body
     assert body.count("\n") <= 2 + 8            # 回执最多带前 8 行进推送
+
+
+# ── 批251：--reopen（done 之后返修的机器位）────────────────────────────────
+
+def make_done_proj(tmp_path):
+    """已收口的清单：带着门禁盖过的验证戳。"""
+    proj = make_proj(tmp_path)
+    mf = proj / ".regress" / "manifests" / "R1.md"
+    mf.write_text(mf.read_text(encoding="utf-8").replace(
+        "status: planning",
+        'status: done\ntest_verified_by: hook\ntest_result: 10/10 passed'), encoding="utf-8")
+    return proj
+
+
+def run_reopen(proj, *args):
+    env = {**os.environ, "CLAUDE_PROJECT_DIR": str(proj), "REGRESS_JOURNAL": "on",
+           "ZCODE_SESSION_ID": "sess-reopen", "CLAUDE_SESSION_ID": ""}
+    mf = proj / ".regress" / "manifests" / "R1.md"
+    return subprocess.run(
+        [sys.executable, SCRIPT, str(mf), *args],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=15)
+
+
+def _content(proj):
+    return (proj / ".regress" / "manifests" / "R1.md").read_text(encoding="utf-8")
+
+
+def test_reopen_flips_back_and_stamps(tmp_path):
+    """done → in-progress：reopened 块落盘，旧验证戳清掉，session 与租约重盖给重开的会话，
+    原批准记录保留，地层留 task_reopened。真仓 T 此前只能手翻 status，为此开过窗。"""
+    proj = make_done_proj(tmp_path)
+    r = run_reopen(proj, "--reopen", "--reason", '审查返修：漏了 "空列表" 的边界')
+    assert r.returncode == 0, r.stderr
+    content = _content(proj)
+    assert re.search(r"^status: in-progress$", content, re.M)
+    assert re.search(r'^reopened:\n  at: "20', content, re.M)
+    assert "审查返修：漏了 '空列表' 的边界" in content        # 双引号换单引号，不炸 YAML
+    assert "test_verified_by" not in content and "test_result" not in content
+    assert 'at: "2026-11-30T10:00:00"' not in content       # 本夹具的 approved.at 原本为空
+    assert re.search(r"^session: sess-reopen$", content, re.M)
+    assert re.search(r"^  holder: sess-reopen$", content, re.M)
+    assert "    status: open" in content                     # 脆弱点的缩进 status 不被误伤
+    evts = [e for e in journal_events(proj) if e.get("kind") == "task_reopened"]
+    assert len(evts) == 1 and evts[0]["manifest_id"] == "R1"
+
+
+def test_reopen_requires_reason_and_only_from_done(tmp_path):
+    proj = make_done_proj(tmp_path)
+    r = run_reopen(proj, "--reopen")
+    assert r.returncode == 1 and "--reason" in r.stderr
+    assert re.search(r"^status: done$", _content(proj), re.M)   # 没动
+    done_text = _content(proj)
+    for status in ("in-progress", "blocked", "planning", "cancelled"):
+        mf = proj / ".regress" / "manifests" / "R1.md"
+        mf.write_text(done_text.replace("status: done", f"status: {status}"), encoding="utf-8")
+        r = run_reopen(proj, "--reopen", "--reason", "x")
+        assert r.returncode == 1, status
+        assert "只有已完成的任务能重开" in r.stderr
+
+
+def test_reopen_twice_keeps_only_the_latest_block(tmp_path):
+    proj = make_done_proj(tmp_path)
+    assert run_reopen(proj, "--reopen", "--reason", "第一次返修").returncode == 0
+    mf = proj / ".regress" / "manifests" / "R1.md"
+    mf.write_text(_content(proj).replace("status: in-progress", "status: done"), encoding="utf-8")
+    assert run_reopen(proj, "--reopen", "--reason", "第二次返修").returncode == 0
+    content = _content(proj)
+    assert content.count("reopened:") == 1
+    assert "第二次返修" in content and "第一次返修" not in content
+
+
+def test_reopen_is_exclusive_with_other_verbs(tmp_path):
+    proj = make_done_proj(tmp_path)
+    r = run_reopen(proj, "--reopen", "--cancel")
+    assert r.returncode == 2 and "一次只能一个" in r.stderr

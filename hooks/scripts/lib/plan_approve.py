@@ -16,6 +16,7 @@
   plan_approve.py <manifest.md> --block --reason R [--tried T] [--unsafe U] [--need N]
                                                                 # 受阻：in-progress/verifying→blocked
   plan_approve.py <manifest.md> --unblock [--resolution ...]   # 解阻：blocked→in-progress
+  plan_approve.py <manifest.md> --reopen --reason "审查返修…"   # 重开：done→in-progress（批251）
 
 漂移检查（版本确定性）：清单创建时戳 base_head；批准时 HEAD 已变则警示
 "计划基于 <sha>，其间已有 N 个新提交"——只警示不阻断，由人类定夺。
@@ -40,6 +41,9 @@ _STATUS_LINE = re.compile(r"^status:\s*\S+.*$", re.M)
 _APPROVED_BLOCK = re.compile(r"^approved:\s*\n(?:[ \t]+.*\n?)*", re.M)
 _BLOCKED_BLOCK = re.compile(r"^blocked:\s*\n(?:[ \t]+.*\n?)*", re.M)
 _PROVISIONAL_BLOCK = re.compile(r"^provisional:\s*\n(?:[ \t]+.*\n?)*", re.M)
+_REOPENED_BLOCK = re.compile(r"^reopened:\s*\n(?:[ \t]+.*\n?)*", re.M)
+# 上一次收尾时门禁盖的验证戳（只认 frontmatter 顶层行）
+_VERIFIED_STAMPS = re.compile(r"^(?:test_verified_by|test_result):[^\n]*\n", re.M)
 _BLOCK_KEYS = ("reason", "tried", "unsafe_why", "need", "at")
 _SESSION_LINE = re.compile(r"^session:\s*\S+.*$", re.M)
 
@@ -212,6 +216,20 @@ def _append_resolved(content, resolved_at, resolution):
     block = m.group(0).rstrip("\n")
     block += f'\n  resolved_at: "{resolved_at}"\n  resolution: "{resolution}"'
     return content[:m.start()] + block + "\n" + content[m.end():]
+
+
+def _set_reopened(content, at, reason):
+    """重开（批251）：status→in-progress + reopened 块重建；清掉上一次收尾的验证戳。
+
+    新改动还没有被验过，清单不能带着门禁盖过的旧戳回到进行中（history 按戳分桶）。
+    多次返修只留最近一次的 reopened 块。reason 走 lambda 替换（同 P1#7）。"""
+    parts = content.split("---", 2)
+    if len(parts) == 3 and not parts[0].strip():
+        parts[1] = _VERIFIED_STAMPS.sub("", parts[1])
+        content = "---".join(parts)
+    content = _REOPENED_BLOCK.sub("", content)
+    block = f'reopened:\n  at: "{at}"\n  reason: "{reason}"'
+    return _STATUS_LINE.sub(lambda _: f"status: in-progress\n{block}", content, count=1)
 
 
 def _set_provisional(content, at, advisor):
@@ -438,6 +456,8 @@ def main():
     ap.add_argument("--need", default="", help="受阻：需要人类提供什么（信息/权限/决策）")
     ap.add_argument("--unblock", action="store_true", help="解阻（blocked→in-progress）")
     ap.add_argument("--resolution", default="", help="解阻：阻塞如何被解除的")
+    ap.add_argument("--reopen", action="store_true",
+                    help="重开（done→in-progress：审查或合并后的返修；--reason 必填）")
     ap.add_argument("--provisional", action="store_true",
                     help="临行（预授权+顾问预审无异议：planning→in-progress，进入否决窗）")
     ap.add_argument("--force-revive", action="store_true",
@@ -447,8 +467,10 @@ def main():
                     help="顾问预审一句话结论（--provisional 必填；必须来自真实 consult，audit 可查）")
     args = ap.parse_args()
 
-    if sum(bool(x) for x in (args.cancel, args.block, args.unblock, args.provisional)) > 1:
-        print("plan_approve: --cancel/--block/--unblock/--provisional 一次只能一个", file=sys.stderr)
+    if sum(bool(x) for x in (args.cancel, args.block, args.unblock, args.provisional,
+                             args.reopen)) > 1:
+        print("plan_approve: --cancel/--block/--unblock/--provisional/--reopen 一次只能一个",
+              file=sys.stderr)
         return 2
 
     path = os.path.abspath(args.manifest)
@@ -590,6 +612,30 @@ def main():
         n = _resolve_pending(mid)
         if n:
             print(f"🔄 已自动回流 {n} 条待决（blocked 推送的裁决=阻塞已解除）")
+        return 0
+
+    if args.reopen:
+        # 批251：done 之后返修的机器位。此前只能手翻 status——真仓 T 为此开过窗
+        # （「把已 done 的清单翻回 in-progress 以走正常提交门禁」）。重盖 session 与
+        # 租约：边界归重开的会话，原会话（若还活着）从此视同他会话。
+        if status not in ("done", "completed"):
+            print(f"plan_approve: 只有已完成的任务能重开（当前 status={status}；"
+                  f"进行中无需重开，已取消的清单另立新单）", file=sys.stderr)
+            return 1
+        if not args.reason:
+            print("plan_approve: --reopen 需要 --reason（为什么返修——写不清就还不是返修）",
+                  file=sys.stderr)
+            return 1
+        new_content = _stamp_lease(  # 重开同盖租约：边界重新有主
+            _stamp_session(_set_reopened(  # P1#7：先算后写
+                content, now, args.reason.replace('"', "'")), mdir), path)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(new_content)
+        journal_append("task_reopened", start_dir=mdir, manifest_id=mid, **_run_kw(fm),
+                       reason=args.reason[:400])
+        print(f"↩️ 已重开：{mid} → in-progress（边界随之恢复，归本会话）")
+        print(f"   返修原因：{args.reason}")
+        print("   → 返修完成后 /regress-finish 收尾；提交照常过门禁，门禁重新盖章")
         return 0
 
     if args.cancel:

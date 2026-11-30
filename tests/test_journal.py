@@ -16,6 +16,20 @@ RISK_WATCH = os.path.join(LIB, "risk_watch.py")
 PROMPT_HOOK = os.path.join(LIB, "prompt_intercept.py")
 
 
+def test_batch251_kinds_are_registered(tmp_path, monkeypatch, capsys):
+    """批251 的三个新 kind（边界拦截、豁免放行、重开）登记在册：写入时不打
+    「未登记」提示——守卫每次拦截都埋一行，提示会把钩子的 stderr 刷满。"""
+    import journal as journal_mod
+    monkeypatch.setenv("REGRESS_JOURNAL", "on")
+    (tmp_path / ".regress").mkdir()
+    for kind in ("boundary_blocked", "boundary_exempt", "task_reopened"):
+        assert journal_append(kind, start_dir=str(tmp_path), cls="x")
+    assert "未登记" not in capsys.readouterr().err
+    registered = journal_mod.kind_kinds(str(tmp_path))["registered"]
+    assert {k: 1 for k in ("boundary_blocked", "boundary_exempt", "task_reopened")} == {
+        k: registered[k] for k in ("boundary_blocked", "boundary_exempt", "task_reopened")}
+
+
 def _feed(script, payload, project_dir, tmp_dir, extra_env=None):
     """喂 stdin 给 hook 脚本；项目指向 tmp project，/tmp 指向 tmp_dir。"""
     env = {**os.environ, "ZCODE_PROJECT_DIR": str(project_dir),

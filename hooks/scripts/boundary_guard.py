@@ -12,8 +12,14 @@
   2. 任务边界：活跃清单（planning/in-progress/verifying/blocked）取并集
      planning=待批准拦编辑；approved.at 非空=人类产物直通视同已批准；
      blocked=受阻拦编辑（合法停止不是绕过理由）
-  3. 无边界信息 → 放行（fail-open，不误锁）
-豁免：.regress/**、AGENTS.md、regress-guard 自身文件。
+  3. 无边界信息 → 放行（fail-open，不误锁）。配了禁改区的项目没有活跃清单时
+     不算「无边界信息」——已跟踪文件与新文件仍拦（批251 把话说对：提交门禁对
+     无清单的提交照常放行，这里是唯一挡着无单可改的那道），消息写明出路。
+豁免：.regress/**、AGENTS.md、regress-guard 自身文件；被 git 忽略的本地产物
+（批251：只在没有清单认领该路径时；.git/依赖/第三方目录与 env 文件不算，
+config boundary.local_artifacts=false 可关）。
+入地层（批251）：每次拦截 boundary_blocked、每次豁免放行 boundary_exempt——
+守卫此前只打印，传感器看得见走窗看不见拦截。
 越界的合法出口：/regress-track 回写 actual_changes（扩界留痕）；
 禁改区的合法出口：/regress-bypass <分钟>（赦后记债）或改 config。
 关闭：.regress/config.json 设 "boundary_enforced": false。
@@ -33,6 +39,7 @@ import os
 import json
 import re
 import fnmatch
+import subprocess
 from datetime import datetime
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -451,6 +458,87 @@ def is_exempt(fp_rel, fp_abs):
     return False
 
 
+# ─── 批251：任务边界只管产品代码 ──────────────────────────────────────
+# 标本（2026-12-01 只读取证）：真仓 T 的 PR 合并后、清扫作业树前，agent 把走查截图
+# 挪进主仓被 git 忽略的取证目录——同一动作反复开 3–15 分钟 bypass 窗，5–7 次。
+# 被 git 忽略的路径本来就不进库，不是任何清单该声明的东西，也不是越界。只挂在
+# 「没有任何清单认领这个路径」的分支上：被清单声明的文件保护不变。
+# 下列路径不算本地产物——它们是代码、依赖与配置（真仓 T 里 config/live-media.local.env
+# 就是真实的直播参数，虽然也被忽略）。
+NOT_LOCAL_PARTS = frozenset({".git", "node_modules", "vendor", "vendors", "third_party",
+                             "third-party", "external"})
+GIT_SAY_TIMEOUT = 3
+
+
+def local_artifacts_enabled(project_dir):
+    """config.boundary.local_artifacts 显式为 false 才关闭（默认开）。"""
+    b = _load_config(project_dir).get("boundary")
+    return not (isinstance(b, dict) and b.get("local_artifacts") is False)
+
+
+def _git_says(root, rel, *args):
+    """git 对一个路径的判定（exit 0 = 是）。git 不在、超时、异常一律 None。"""
+    try:
+        r = subprocess.run(["git", "-C", root, *args, "--", rel],
+                           capture_output=True, timeout=GIT_SAY_TIMEOUT)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    return r.returncode == 0
+
+
+def classify_target(fp_abs, roots):
+    """写目标的类别 → (类别, 相对所在根的路径, 所在根)。只读，只在拦或豁的那一刻调用。
+
+    已跟踪=git 的索引里有；否则被忽略=git 的忽略规则认；存在=未跟踪；不存在=新文件；
+    所有根之外=项目外。判不出给「未知」——调用方按不豁免处理，行为同没有这一段。
+    """
+    try:
+        real = os.path.realpath(fp_abs)
+        for root in roots:
+            rroot = os.path.realpath(root)
+            if not path_within(real, rroot):
+                continue
+            rel = os.path.relpath(real, rroot).replace(os.sep, "/")
+            tracked = _git_says(root, rel, "ls-files", "--error-unmatch")
+            if tracked:
+                return "已跟踪", rel, root
+            ignored = _git_says(root, rel, "check-ignore", "-q")
+            if ignored:
+                return "被忽略", rel, root
+            if tracked is None or ignored is None:
+                return "未知", rel, root  # git 不在或超时：类别不下结论
+            return ("未跟踪" if os.path.lexists(real) else "新文件"), rel, root
+        return "项目外", os.path.normpath(fp_abs).replace(os.sep, "/"), ""
+    except Exception:
+        return "未知", "", ""
+
+
+def _is_local_artifact(kind, rel):
+    """被忽略才算本地产物，且路径里没有代码/依赖目录、文件名不是 env。"""
+    if kind != "被忽略" or not rel:
+        return False
+    parts = rel.split("/")
+    name = parts[-1].lower()
+    return (not any(p in NOT_LOCAL_PARTS for p in parts)
+            and not name.startswith(".env") and not name.endswith(".env"))
+
+
+def _journal(project_dir, kind, **fields):
+    """批251：拦截与豁免入地层。best-effort——地层是增强，写不成绝不改变判决。"""
+    try:
+        from journal import journal_append
+        journal_append(kind, start_dir=project_dir, **fields)
+    except Exception:
+        pass
+
+
+def _trace_block(project_dir, roots, fp_rel, fp_abs, cls, tool, active):
+    """拦截入地层一行：类别 + 目标类别（问 git，所以只在拦的那一刻）。"""
+    kind, rel, _root = classify_target(fp_abs, roots)
+    _journal(project_dir, "boundary_blocked", cls=cls, target=rel or fp_rel,
+             tkind=kind, tool=tool, active=active)
+
+
 def _escape_valve_open():
     """崩溃路径逃生阀前置检查（批135，顾问前置条件）：
 
@@ -478,6 +566,11 @@ def _fail_closed(reason):
     """
     if _escape_valve_open():
         sys.exit(0)
+    try:
+        _journal(find_project_dir() or "", "boundary_blocked", cls="fail_closed",
+                 reason=str(reason)[:200])
+    except Exception:
+        pass
     try:
         print(
             f"REGRESS-GUARD: ⛔ 边界守卫 fail-closed\n"
@@ -589,6 +682,8 @@ def main():
 
         # ─── 1. 项目级禁改区：与任务无关，任何状态都拦 ───
         if forb and any(path_matches(rel, forb, []) for rel in rels):
+            _trace_block(project_dir, roots, fp_rel, fp_abs, cls="forbidden", tool=tool,
+                         active=len(boundaries))
             print(
                 f"REGRESS-GUARD: ⛔ 项目禁改区\n"
                 f"  {fp_rel}{via}\n"
@@ -632,6 +727,8 @@ def main():
                 f_ids = ", ".join(f"{mid or os.path.basename(mf)}（{sid[:8]}…）"
                                   for mf, mid, _, _, sid in foreign[:3])
                 both = "（你的清单也声明了此文件——双方都计划了它，真冲突）" if own else ""
+                _trace_block(project_dir, roots, fp_rel, fp_abs, cls="cross_session", tool=tool,
+                             active=len(boundaries))
                 print(
                     f"REGRESS-GUARD: 🔀 跨会话作业中\n"
                     f"  {fp_rel}{via}\n"
@@ -663,6 +760,8 @@ def main():
                                 for mf, mid, status, _, _ in matched if status == "planning"]
                 if planning_ids:
                     extra = f"\n  （另有待批准清单：{', '.join(planning_ids[:3])}）"
+                _trace_block(project_dir, roots, fp_rel, fp_abs, cls="task_blocked", tool=tool,
+                             active=len(boundaries))
                 print(
                     f"REGRESS-GUARD: 🛑 任务受阻\n"
                     f"  {fp_rel}{via}\n"
@@ -679,6 +778,8 @@ def main():
             # 只命中待批准（planning）清单：计划审批的机器强制——批准前拦编辑
             ids = ", ".join(mid or os.path.basename(mf)
                             for mf, mid, _, _, _ in matched[:3])
+            _trace_block(project_dir, roots, fp_rel, fp_abs, cls="planning", tool=tool,
+                         active=len(boundaries))
             print(
                 f"REGRESS-GUARD: ⏸ 计划待批准\n"
                 f"  {fp_rel}{via}\n"
@@ -693,7 +794,36 @@ def main():
             )
             sys.exit(2)
 
+        # ─── 2. 兜底：没有任何清单认领这个路径 ───────────────────────────
+        tkind, trel, _troot = classify_target(fp_abs, roots)
+        target = trel or fp_rel
+        if (tkind == "被忽略" and local_artifacts_enabled(project_dir)
+                and _is_local_artifact(tkind, trel)):
+            # 批251：被 git 忽略的本地产物不进任务边界——它们本来就不进库
+            _journal(project_dir, "boundary_exempt", rule="ignored", target=target,
+                     tool=tool, active=len(boundaries))
+            continue
+        if not boundaries:
+            # 批251：配了禁改区的项目在单与单之间。判决不变——提交门禁对无清单的提交
+            # 照常放行，这里是唯一挡着无单可改的那道；但把话说对：旧文案列着一个空的
+            # 清单名单，三条路没有一条对得上（真仓 T 的人类明令删杂物被拦后开窗）
+            _journal(project_dir, "boundary_blocked", cls="no_manifest", target=target,
+                     tkind=tkind, tool=tool, active=0)
+            print(
+                f"REGRESS-GUARD: 🚧 当前无活跃清单\n"
+                f"  {fp_rel}{via}\n"
+                f"  这个项目配了禁改区——单与单之间，已跟踪文件与新文件要先立单。\n\n"
+                f"  被忽略的本地产物不受此限（v2.8.48）；没配禁改区的项目此刻是放行的。\n"
+                f"  1. 新任务 → /regress-plan（小改动 /regress-quick）\n"
+                f"  2. 上一单的返修 → python3 {APPROVE_SCRIPT} <清单> --reopen --reason \"…\"\n"
+                f"  3. 未跟踪杂物常要清 → .regress/config.json 的 boundary.include 加目录\n\n"
+                f"  需要临时绕过：/regress-bypass <分钟>",
+                file=sys.stderr,
+            )
+            sys.exit(2)
         ids = ", ".join(b[3] or os.path.basename(b[0]) for b in boundaries[:3])
+        _journal(project_dir, "boundary_blocked", cls="out_of_boundary", target=target,
+                 tkind=tkind, tool=tool, active=len(boundaries))
         print(
             f"REGRESS-GUARD: 🚧 开发边界拦截\n"
             f"  {fp_rel}{via}\n"
