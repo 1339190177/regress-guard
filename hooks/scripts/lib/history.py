@@ -1525,6 +1525,390 @@ def slo_summary(regress_dir):
     return out
 
 
+# ─── v2.8.46（批249）AI 续作友好度·实测 ───────────────────────────────
+# 静态清单测的是「有没有」（AGENTS.md 在不在、CI 配没配），摩擦来自「怎么长」：
+# 中央注册表人人加行、序号手工让号、刻录只增不减。标本（2026-11-30 只读取证）
+# ——真仓 T 入口文档三层、活范本、守卫测试、CI 俱全，行业清单逐项过关，5 天
+# 仍开 37 个 bypass 窗，理由约六成是共享产物上的并行协调；归档期 464 次拦截
+# 实质类为 0，头号是 no_test_runner 156 次（验证回路首月开路）。这些全是门禁
+# 已经记下的事，只是没人归类。只聚合不判断：不出总分、不拦任何东西。
+BYPASS_BUCKETS = (
+    ("让号", ("让号", "被占", "占用", "撞号")),
+    ("共享冲突", ("共享", "注册表", "同文件", "他会话", "并行会话", "同时声明",
+               "声明重叠", "加行", "账本", "冲突")),
+    ("收口后", ("收口", "残留", "自清", "作业树", "已合并", "并入", "留档")),
+    ("人类临时令", ("人类令", "人类会话", "人类批准", "人类授权", "领航")),
+    ("取证", ("取证", "走查", "探针", "调研", "截图", "证据")),
+)
+HOT_FILE_MIN = 3            # 窗口内被这么多张清单声明的文件算协调热点（只标注）
+CONTROL_MIN_EVALS = 20      # 末次开火之后门禁至少评估这么多次，才敢说「静默」
+CONTROL_MIN_DAYS = 3        # 且末次开火至少隔了这么多天——高频项目半天就能攒满评估数
+THIN_EVALS = 10             # 窗口内门禁评估不足这么多次：样本不足，不下结论
+BIG_FILE_LINES = 1000       # 可读预算阈值（行）
+BIG_LEDGER_BYTES = 200_000  # 决策账本超过这个体量：失忆读者读不完
+BIG_AGENTS_BYTES = 30_000   # 入口文件超过这个体量：每轮注入的都是税
+# 可读预算只看手写源码：二进制与生成物（.wasm、锁文件、打包产物）不是读给 agent 改的
+SRC_EXTS = {".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".vue", ".svelte",
+            ".java", ".kt", ".go", ".rs", ".rb", ".php", ".cs", ".c", ".h", ".cc",
+            ".cpp", ".hpp", ".swift", ".sh", ".sql", ".css", ".scss", ".less",
+            ".html", ".htm"}
+# 路径里带这些目录的是搬进来的第三方代码，不是读给 agent 改的
+VENDOR_DIRS = {"vendor", "vendors", "third_party", "third-party", "external", "node_modules"}
+_SKIP_DIRS = {"node_modules", ".git", ".local", ".regress", "dist", ".next",
+              "output", "work", "__pycache__", ".venv"}
+AIFRIENDLY_UNMEASURED = ("未测量 ≠ 良好：测试回路耗时、入口文档内容质量、代码健康、"
+                        "跨项目可比性——本读数都不测")
+
+
+def _bypass_bucket(reason):
+    """bypass 窗口理由 → 桶名。关键词启发式，按表序首个命中；对不上记「其他」。"""
+    for name, keys in BYPASS_BUCKETS:
+        if any(k in reason for k in keys):
+            return name
+    return "其他"
+
+
+def _count_lines(path):
+    try:
+        if os.path.getsize(path) > 5_000_000:
+            return None
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return sum(1 for _ in f)
+    except OSError:
+        return None
+
+
+def _readme_version(path):
+    """模板机器生成行里的版本号；读不到或已被人工定制（删了生成行）返回 None。"""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            m = re.search(r"generated-by:\s*regress-guard\s+(v[\d.]+)", f.read())
+    except OSError:
+        return None
+    return m.group(1) if m else None
+
+
+def _dangling_pointers(regress_dir, root):
+    """.regress/README.md 里用反引号点到、却不存在的文件（先按相对 .regress/ 找，
+    再按相对项目根找）。标本：真仓 T 的入口文档写着「先读 product-context.md」，
+    该文件从没建过。"""
+    try:
+        with open(os.path.join(regress_dir, "README.md"), encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return []
+    out = []
+    for name in re.findall(r"`([^`\s]+\.md)`", text):
+        if name in out or os.path.exists(os.path.join(regress_dir, name)) \
+                or os.path.exists(os.path.join(root, name)):
+            continue
+        out.append(name)
+    return out
+
+
+def _agents_sizes(root, limit=400):
+    """项目里各层 AGENTS.md 的体量（相对路径, 字节），大的在前。有界遍历：
+    跳过依赖与产物目录，最多看 limit 个目录。"""
+    out, seen = [], 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
+        seen += 1
+        if seen > limit:
+            dirnames[:] = []
+        if "AGENTS.md" not in filenames:
+            continue
+        full = os.path.join(dirpath, "AGENTS.md")
+        try:
+            out.append((os.path.relpath(full, root), os.path.getsize(full)))
+        except OSError:
+            continue
+    return sorted(out, key=lambda kv: -kv[1])
+
+
+def _declared_files(data):
+    """清单 planned_changes 里的文件路径（列表项是映射或裸字符串都认）。"""
+    items = data.get("planned_changes") or []
+    if isinstance(items, dict):
+        items = list(items.values())
+    out = []
+    for item in items:
+        rel = item.get("file") if isinstance(item, dict) else item
+        rel = str(rel or "").strip().strip("\"'")
+        if rel.startswith("./"):      # 只去这一对——.regress/… 的前导点要留着
+            rel = rel[2:]
+        if rel:
+            out.append(rel)
+    return out
+
+
+def _locate(root, repo, rel):
+    """清单里的路径按两种惯例解析：相对项目根，或相对 frontmatter 的 repo 子仓。"""
+    rel = rel.replace("\\", "/")
+    for cand in (os.path.join(root, rel), os.path.join(root, repo, rel) if repo else None):
+        if cand and os.path.isfile(cand):
+            return cand
+    return None
+
+
+def _merge_key(rel, located, root):
+    """清单里相对子仓写的路径在项目根下找不到时，按路径后缀并到已解析的同名文件上。
+    只有一个候选才并——两个包里的同名文件不替人猜。标本：自仓新版清单写
+    .zcode-plugin/plugin.json、老清单带 regress-guard/ 前缀，同一文件数成了两个。"""
+    rel = rel.replace("\\", "/")
+    hits = [real for real in located if real.replace(os.sep, "/").endswith("/" + rel)]
+    return os.path.relpath(hits[0], root) if len(hits) == 1 else rel
+
+
+def _is_source(real):
+    """手写源码才算可读预算：扩展名在表内，不在第三方目录里，不是压缩或生成物。"""
+    parts = real.replace("\\", "/").split("/")
+    name = parts[-1].lower()
+    return (bool(parts) and not any(p in VENDOR_DIRS for p in parts[:-1])
+            and os.path.splitext(name)[1] in SRC_EXTS
+            and ".min." not in name and not name.endswith(".d.ts"))
+
+
+def aifriendly(regress_dir, days=30, now=None):
+    """AI 续作友好度·实测（批249）——五类读数，全部由门禁与地层已经记下的事派生。
+
+    只把门禁已经记下的摩擦归类，不新增采集、不出总分、不拦任何东西：
+      S1 验证回路   no_test_runner 的开火与静默、走窗提交占比、实质类拦截占比
+      S2 协调热点   窗口内被多张清单声明的文件、跨会话冲突次数
+      S3 治理错配   bypass 窗口理由按关键词分桶（同文去重）、compound_stage_commit 复发
+      S4 知识层预算 decisions.md / AGENTS.md / 清单的体量，.regress/README 的模板版本差
+      S5 可读预算   窗口内被声明的文件里最大的几个（行数）
+      control       阳性对照——静默的拦截原因及其后的门禁评估次数
+    分母为空时比率记 None——不把「没有样本」伪造成 0%。bypass 理由分桶是关键词
+    启发式（oracle 类脆弱点）：只排序，不下结论。
+    """
+    from collections import Counter
+    from datetime import timedelta
+    import glob
+    now = now or datetime.now()
+    cutoff = (now - timedelta(days=days)).isoformat()
+    events = _sorted_events(regress_dir)
+    win = [e for e in events if str(e.get("timestamp") or "") >= cutoff]
+    root = os.path.dirname(os.path.abspath(regress_dir.rstrip("/\\")))
+    gate_all = [e for e in events if e.get("event") in _GATE_EVENTS]
+    gate_win = [e for e in win if e.get("event") in _GATE_EVENTS]
+    blocked = [e for e in gate_win if e.get("event") == "commit_blocked"]
+    reasons = Counter(str(e.get("reason") or "") for e in blocked if e.get("reason"))
+
+    # 阳性对照：每种拦截原因最后一次开火之后，门禁又评估了多少次、隔了多少天。
+    # 只看末次开火之后——修复就发生在窗口内时（真仓 T 的 no_test_runner：
+    # 10-23 至 11-23 开火 156 次，其后 311 次评估零开火），窗口口径会把它
+    # 误报成「仍在开火」。
+    control = []
+    all_fires = Counter(str(e.get("reason") or "") for e in gate_all
+                        if e.get("event") == "commit_blocked" and e.get("reason"))
+    for reason, n in all_fires.items():
+        stamps = [str(e.get("timestamp") or "") for e in gate_all
+                  if e.get("event") == "commit_blocked" and e.get("reason") == reason]
+        since = sum(1 for e in gate_all if str(e.get("timestamp") or "") > stamps[-1])
+        last = _parse_ts(stamps[-1])
+        idle_days = (now - last).total_seconds() / 86400 if last else 0.0
+        control.append({"reason": reason, "fires": n, "first": stamps[0][:10],
+                        "last": stamps[-1][:16], "since": since,
+                        "in_window": reasons.get(reason, 0),
+                        "silent": since >= CONTROL_MIN_EVALS and idle_days >= CONTROL_MIN_DAYS})
+    control.sort(key=lambda r: -r["fires"])
+
+    # S1：走窗提交占比优先用提交观测（含带外），没有观测钩子时退回门禁自己的账
+    observed = [e for e in win if e.get("event") == "commit_observed"]
+    via_bypass = sum(1 for e in observed if e.get("source") == "zcode-bypass")
+    used = sum(1 for e in win if e.get("event") == "bypass_used")
+    passed = len(gate_win) - len(blocked)
+    if observed:
+        bypass = (via_bypass, len(observed))
+    elif used or passed:
+        bypass = (used, passed + used)
+    else:
+        bypass = None
+    substance = reasons.get("test_failed", 0) + reasons.get("fragile_verify_failed", 0)
+
+    # S2 / S5：窗口内动过的清单声明的文件
+    try:
+        from manifest_parser import parse_frontmatter
+    except ImportError:
+        parse_frontmatter = None
+    manifests = sorted(glob.glob(os.path.join(regress_dir, "manifests", "*.md")))
+    m_cutoff = (now - timedelta(days=days)).timestamp()
+    entries = []
+    for path in manifests:
+        if parse_frontmatter is None or os.path.getmtime(path) < m_cutoff:
+            continue
+        try:
+            data = parse_frontmatter(path) or {}
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        repo = str(data.get("repo") or "")
+        for rel in _declared_files(data):
+            entries.append((rel, _locate(root, repo, rel)))
+    located = {real for _rel, real in entries if real}
+    hot = Counter()
+    for rel, real in entries:
+        hot[os.path.relpath(real, root) if real else _merge_key(rel, located, root)] += 1
+    sizes = []
+    for real in sorted(located):
+        if not _is_source(real):
+            continue
+        n = _count_lines(real)
+        if n is not None and n >= BIG_FILE_LINES:
+            sizes.append((os.path.relpath(real, root), n))
+    sizes.sort(key=lambda kv: -kv[1])
+
+    # S3：bypass 窗口理由分桶；同文理由只算一条（重复文本多半是同一件事的例行开窗）
+    windows = [w for w in bypass_windows(regress_dir, now=now, recent=None)["recent"]
+               if str(w.get("opened_at") or "") >= cutoff]
+    seen, buckets, dup, blank = set(), Counter(), 0, 0
+    for w in windows:
+        text = str(w.get("reason") or "").strip()
+        if not text:
+            blank += 1
+        elif text in seen:
+            dup += 1
+        else:
+            seen.add(text)
+            buckets[_bypass_bucket(text)] += 1
+
+    # S4：知识层体量
+    decisions = os.path.join(regress_dir, "decisions.md")
+    dec_bytes = os.path.getsize(decisions) if os.path.isfile(decisions) else None
+    dec_entries = (_count_heading2(decisions) if dec_bytes is not None else 0)
+    here = os.path.dirname(os.path.abspath(__file__))
+    template = None
+    for cand in (os.path.join(here, "..", "..", "..", "templates", "regress-dir-readme.md"),
+                 os.path.join(here, "..", "templates", "regress-dir-readme.md")):
+        template = _readme_version(os.path.normpath(cand))
+        if template:
+            break
+    readme_path = os.path.join(regress_dir, "README.md")
+    readme = _readme_version(readme_path)
+    knowledge = {
+        "decisions_bytes": dec_bytes, "decisions_entries": dec_entries,
+        "agents": _agents_sizes(root)[:4], "manifests": len(manifests),
+        "readme": readme, "template": template,
+        "readme_exists": os.path.isfile(readme_path),
+        "dangling": _dangling_pointers(regress_dir, root),
+        "cards": (os.path.isfile(os.path.join(regress_dir, "product-arch.md")),
+                  os.path.isfile(os.path.join(regress_dir, "product-context.md"))),
+    }
+    return {
+        "window_days": days, "evaluations": len(gate_win),
+        "s1": {"loop": loop_health(regress_dir)["state"], "bypass": bypass,
+               "substance": (substance, len(blocked)),
+               "no_test_runner": next((r for r in control
+                                       if r["reason"] == "no_test_runner"), None)},
+        "s2": {"clash": reasons.get("cross_session_clash", 0),
+               "hot": [(f, n) for f, n in hot.most_common() if n >= HOT_FILE_MIN][:8],
+               "coord": buckets["让号"] + buckets["共享冲突"]},
+        "s3": {"windows": len(windows), "dup": dup, "blank": blank,
+               "buckets": dict(buckets), "compound": reasons.get("compound_stage_commit", 0)},
+        "s4": knowledge,
+        "s5": sizes[:10],
+        "control": control,
+        "unmeasured": AIFRIENDLY_UNMEASURED,
+    }
+
+
+def _count_heading2(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return sum(1 for line in f if line.startswith("## "))
+    except OSError:
+        return 0
+
+
+def _kb(n):
+    return f"{n / 1024:.0f}KB" if n is not None else "缺"
+
+
+def format_aifriendly(data):
+    """aifriendly 的读数 → 人读的几行。每类一行读数、一行路由；末行恒印未测项。"""
+    s1, s2, s3, s4 = data["s1"], data["s2"], data["s3"], data["s4"]
+    thin = data["evaluations"] < THIN_EVALS
+    lines = [f"AI 续作友好度·实测（近 {data['window_days']} 天）：门禁评估 {data['evaluations']} 次"]
+    if thin:
+        lines.append(f"  S1 验证回路：样本不足（{data['evaluations']} 次评估），不下结论——不等于良好")
+    else:
+        head = "  S1 验证回路：回路" + {"closed": "闭合", "partial": "部分开路",
+                                      "open": "⚠️ 开路"}.get(s1["loop"], "样本不足")
+        ntr = s1["no_test_runner"]
+        if ntr:
+            if ntr["silent"]:
+                mark = "✅ 已静默"
+            elif ntr["since"] < CONTROL_MIN_EVALS:
+                mark = f"⚠️ 末次开火后只隔了 {ntr['since']} 次评估（不足 {CONTROL_MIN_EVALS}）"
+            else:
+                mark = f"⏳ 末次开火距今不足 {CONTROL_MIN_DAYS} 天，观察中"
+            head += (f"｜no_test_runner 累计 {ntr['fires']} 次（{ntr['first']} 至 {ntr['last']}，"
+                     f"其后 {ntr['since']} 次评估）{mark}")
+        if s1["bypass"]:
+            a, b = s1["bypass"]
+            head += f"｜走窗提交 {a}/{b}（{a / b:.0%}）"
+        sub, blk = s1["substance"]
+        head += f"｜实质类拦截 {sub}/{blk}"
+        lines.append(head)
+        lines.append("     ↳ 路由：开路 → test_runner.cmd 与 /regress-init 第 6 步标定；"
+                     "实质类为零而走窗高 → 回路没在咬人")
+    head = f"  S2 协调热点：跨会话冲突 {s2['clash']} 次"
+    if s2["hot"]:
+        head += f"｜窗口内 ≥{HOT_FILE_MIN} 张清单声明的文件 {len(s2['hot'])} 个"
+    lines.append(head)
+    for rel, n in s2["hot"][:6]:
+        lines.append(f"     · {n} 张清单 {rel}")
+    lines.append("     ↳ 路由：热点文件进 /regress-plan 4.6 跨层之问；"
+                 "中央注册表 → 分区式登记（每特性一文件）")
+    parts = "、".join(f"{k} {v}" for k, v in s3["buckets"].items()) or "无"
+    lines.append(f"  S3 治理错配：bypass 窗口 {s3['windows']} 个（同文重复 {s3['dup']} 条已合并，"
+                 f"未填原因 {s3['blank']} 个）—— {parts}"
+                 f"｜compound_stage_commit {s3['compound']} 次")
+    lines.append("     ↳ 路由：形式类占比高 → 前馈（机器补写）；收口后被拦、临时令无单 → "
+                 "清单 cleanup 段 / 事后立单")
+    head = f"  S4 知识层预算：decisions.md {_kb(s4['decisions_bytes'])}/{s4['decisions_entries']} 条"
+    if s4["decisions_bytes"] and s4["decisions_bytes"] > BIG_LEDGER_BYTES:
+        head += " ⚠️ 读不完"
+    if s4["agents"]:
+        rel, n = s4["agents"][0]
+        head += f"｜AGENTS.md 最大 {_kb(n)}（{rel}）" + (" ⚠️" if n > BIG_AGENTS_BYTES else "")
+    head += f"｜清单 {s4['manifests']} 张"
+    if s4["readme"] and s4["template"]:
+        gap = f"（插件模板 {s4['template']}）" if s4["readme"] != s4["template"] else ""
+        head += f"｜.regress/README 模板 {s4['readme']}{gap}"
+    elif s4["readme_exists"]:
+        head += "｜.regress/README 已定制"
+    if s4["dangling"]:
+        head += "｜⚠️ 入口文档指向不存在的文件：" + "、".join(s4["dangling"][:4])
+    head += "｜模块卡" + ("有" if s4["cards"][0] else "缺") + "·上下文卡" + ("有" if s4["cards"][1] else "缺")
+    lines.append(head)
+    lines.append("     ↳ 路由：读不完的刻录 → 派生索引（/regress-learn 规律块、模块卡）；"
+                 "入口文档的悬空指针 → 补文件或改指路")
+    big = data["s5"]
+    if big:
+        lines.append(f"  S5 可读预算：窗口内被声明的文件里 ≥{BIG_FILE_LINES} 行的 {len(big)} 个，"
+                     f"最大 {big[0][1]} 行 {big[0][0]}")
+    else:
+        lines.append(f"  S5 可读预算：窗口内被声明的文件里没有 ≥{BIG_FILE_LINES} 行的")
+    lines.append("     ↳ 路由：大文件 → 下一张计划卡的设计取舍里答拆不拆")
+    # 阳性对照是这份读数的核心计分：静默的只列名字，仍复发的逐个给末次时间
+    # 与其后的评估数——那是要路由去物化的
+    silent = [r for r in data["control"] if r["silent"]]
+    firing = [r for r in data["control"] if not r["silent"]]
+    if not data["control"]:
+        lines.append("  阳性对照：无拦截记录")
+    else:
+        names = "、".join(r["reason"] for r in silent[:8]) + ("…" if len(silent) > 8 else "")
+        lines.append(f"  阳性对照：已静默 {len(silent)} 种（{names or '无'}）"
+                     f"｜仍复发 {len(firing)} 种")
+        for r in firing[:6]:
+            lines.append(f"     · {r['reason']} 累计 {r['fires']} 次，末次 {r['last']}，"
+                         f"其后 {r['since']} 次评估")
+    lines.append("  " + data["unmeasured"])
+    return "\n".join(lines)
+
+
 def _resolve_regress_dir(path):
     """命令行入口同时接受项目根与 .regress 目录（批238）。
 
@@ -1563,6 +1947,10 @@ if __name__ == "__main__":
     elif cmd == "planboard":
         # 批245：母计划汇总——带父链接的清单按母计划归类，独立清单如实计数
         print(format_planboard(regress_dir))
+    elif cmd == "aifriendly":
+        # 批249：AI 续作友好度·实测——五类读数加阳性对照，只聚合不判断
+        print(format_aifriendly(aifriendly(
+            regress_dir, days=int(sys.argv[3]) if len(sys.argv) > 3 else 30)))
     if cmd == "summary":
         s = summarize(regress_dir)
         print(json.dumps(s, ensure_ascii=False, indent=2))

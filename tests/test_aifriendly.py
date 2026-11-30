@@ -1,0 +1,412 @@
+"""AI 续作友好度·实测（批249，history.py aifriendly）的单元测试。
+
+夹具直接往临时 .regress 里写带显式时间戳的事件与清单——读数全靠既有记录派生，
+夹具就是「门禁已经记下的事」。时间一律相对固定的 NOW，断言不依赖真实时钟。
+"""
+import json
+import os
+import subprocess
+import sys
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+LIB = os.path.join(os.path.dirname(__file__), "..", "hooks", "scripts", "lib")
+sys.path.insert(0, LIB)
+
+from history import aifriendly, format_aifriendly  # noqa: E402
+
+NOW = datetime(2026, 11, 30, 20, 0, 0)
+
+
+@pytest.fixture
+def project(tmp_path):
+    """项目根：.regress 在根下。返回 (root, regress_dir)，都是 str。"""
+    rdir = tmp_path / ".regress"
+    (rdir / "manifests").mkdir(parents=True)
+    return str(tmp_path), str(rdir)
+
+
+def _ts(days_ago, hour=12):
+    return (NOW - timedelta(days=days_ago)).replace(hour=hour).isoformat()
+
+
+def _ev(event, days_ago, _hour=12, **fields):
+    row = {"timestamp": _ts(days_ago, _hour), "event": event, "manifest_id": "R1",
+           "schema_version": 1, "session_id": "s1"}
+    row.update(fields)
+    return json.dumps(row, ensure_ascii=False)
+
+
+def _write_history(rdir, live=(), archive=()):
+    for name, rows in (("history.jsonl", live), ("history-archive.jsonl", archive)):
+        if rows:
+            (Path(rdir) / name).write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+
+def _gate_traffic(count, first_day=10):
+    """窗口内的门禁流量：四分之一是实质类拦截（测试红），其余放行且真跑过测试。"""
+    rows = []
+    for i in range(count):
+        if i % 4:
+            rows.append(_ev("commit_passed", first_day - i % (first_day - 1), runner="jest"))
+        else:
+            rows.append(_ev("commit_blocked", first_day - i % (first_day - 1), reason="test_failed"))
+    return rows
+
+
+def _manifest(rdir, mid, files, repo="", age_days=0):
+    body = ["---", f"id: {mid}", "status: done"]
+    if repo:
+        body.append(f"repo: {repo}")
+    body.append("planned_changes:")
+    for n, rel in enumerate(files, 1):
+        body += [f"  - id: F{n}", f'    file: "{rel}"', "    type: behavior"]
+    body += ["---", f"# {mid}", ""]
+    path = Path(rdir) / "manifests" / f"{mid}.md"
+    path.write_text("\n".join(body), encoding="utf-8")
+    at = (NOW - timedelta(days=age_days)).timestamp()
+    os.utime(path, (at, at))
+    return path
+
+
+def _window(wid, days_ago, reason=None):
+    return _ev("bypass_opened", days_ago, window=wid, reason=reason or "",
+               until=_ts(days_ago - 1), minutes=30)
+
+
+def _text(root, rdir, days=30):
+    return format_aifriendly(aifriendly(rdir, days=days, now=NOW))
+
+
+# ── 阳性对照：传感器自己的 oracle ─────────────────────────────────────────
+
+def test_control_detects_silenced_reason(project):
+    """一种拦截原因曾经常开火、修掉之后再没开过——读数必须把它认成「已静默」，
+    并给出末次开火之后门禁评估了多少次（这是敢说静默的样本量）。"""
+    _, rdir = project
+    archive = [_ev("commit_blocked", 40 + i, reason="no_test_runner") for i in range(30)]
+    archive += [_ev("commit_passed", 40 + i, runner="none") for i in range(30)]
+    _write_history(rdir, live=_gate_traffic(40), archive=archive)
+    d = aifriendly(rdir, now=NOW)
+    ntr = d["s1"]["no_test_runner"]
+    assert ntr["fires"] == 30
+    assert ntr["in_window"] == 0
+    assert ntr["since"] == 40
+    assert ntr["silent"] is True
+    text = format_aifriendly(d)
+    assert "✅ 已静默" in text and "no_test_runner" in text
+    assert "已静默 1 种（no_test_runner）" in text
+    # 仍在复发的逐个给末次时间与其后的评估数——那是要路由去物化的
+    assert "仍复发 1 种" in text
+    assert "test_failed 累计" in text and "次评估" in text
+
+
+def test_control_not_fooled_when_reason_still_fires(project):
+    """末次开火之后门禁只评估了十几次：不够说静默——两条线（评估数、天数）都是定的。"""
+    _, rdir = project
+    archive = [_ev("commit_blocked", 40 + i, reason="no_test_runner") for i in range(30)]
+    live = _gate_traffic(40) + [_ev("commit_blocked", 5, reason="no_test_runner")]
+    _write_history(rdir, live=live, archive=archive)
+    d = aifriendly(rdir, now=NOW)
+    assert d["s1"]["no_test_runner"]["in_window"] == 1
+    assert d["s1"]["no_test_runner"]["since"] == 12
+    assert d["s1"]["no_test_runner"]["silent"] is False
+    assert "⚠️ 末次开火后只隔了 12 次评估（不足 20）" in format_aifriendly(d)
+
+
+def test_control_sees_a_fix_that_happened_inside_the_window(project):
+    """修复落在窗口内（真仓 T 标本：10-23 至 11-23 开火 156 次，其后 311 次评估
+    零开火）——窗口口径会把它误报成仍在开火。静默只看末次开火之后。"""
+    _, rdir = project
+    archive = [_ev("commit_blocked", 40 + i, reason="no_test_runner") for i in range(30)]
+    live = [_ev("commit_blocked", 20 - i // 2, reason="no_test_runner") for i in range(20)]
+    live += _gate_traffic(60, first_day=10)
+    _write_history(rdir, live=live, archive=archive)
+    d = aifriendly(rdir, now=NOW)
+    ntr = d["s1"]["no_test_runner"]
+    assert ntr["in_window"] == 20
+    assert ntr["since"] == 60
+    assert ntr["silent"] is True
+    assert "已静默" in format_aifriendly(d)
+
+
+def test_control_waits_a_few_days_even_when_evaluations_accumulate(project):
+    """高频项目半天就能攒满评估数：末次开火距今不足三天时只说观察中，不说静默。"""
+    _, rdir = project
+    live = [_ev("commit_blocked", 1, reason="no_test_runner", _hour=8)]
+    live += [_ev("commit_passed", 1, runner="jest", _hour=16) for _ in range(25)]
+    _write_history(rdir, live=live)
+    ntr = aifriendly(rdir, now=NOW)["s1"]["no_test_runner"]
+    assert ntr["since"] == 25 and ntr["silent"] is False
+
+
+def test_control_needs_enough_evaluations_after_last_fire(project):
+    """末次开火之后门禁只评估了两次——不够说静默：两条线都是定的，不测出来。"""
+    _, rdir = project
+    _write_history(rdir, live=[_ev("commit_blocked", 20, reason="no_test_runner"),
+                               _ev("commit_passed", 10, runner="jest"),
+                               _ev("commit_passed", 9, runner="jest")])
+    d = aifriendly(rdir, now=NOW)
+    assert d["s1"]["no_test_runner"]["since"] == 2
+    assert d["s1"]["no_test_runner"]["silent"] is False
+
+
+def test_thin_sample_does_not_conclude(project):
+    """窗口内门禁评估不足：验证回路与阳性对照都只说「样本不足，不下结论」。"""
+    _, rdir = project
+    _write_history(rdir, live=_gate_traffic(3))
+    text = _text(*project)
+    assert "样本不足（3 次评估），不下结论" in text
+    assert "✅ 已静默" not in text
+    assert "回路闭合" not in text
+
+
+# ── S3 去噪与分桶 ────────────────────────────────────────────────────────
+
+def test_bypass_reasons_deduped_and_bucketed(project):
+    """同文理由只算一条（重复文本多半是同一件事的例行开窗），按关键词分桶，
+    对不上的记「其他」，没填原因的单列。"""
+    _, rdir = project
+    live = [_window("w1", 5, "迁移 118 让号到 119"),
+            _window("w2", 5, "迁移 118 让号到 119"),
+            _window("w3", 4, "迁移 118 让号到 119"),
+            _window("w4", 4, "向共享注册表 migrate.test.mjs 加一行"),
+            _window("w5", 3, "整理一下"),
+            _window("w6", 3)]
+    _write_history(rdir, live=live)
+    d = aifriendly(rdir, now=NOW)
+    assert d["s3"]["windows"] == 6
+    assert d["s3"]["dup"] == 2
+    assert d["s3"]["blank"] == 1
+    assert d["s3"]["buckets"] == {"让号": 1, "共享冲突": 1, "其他": 1}
+    assert d["s2"]["coord"] == 2
+
+
+def test_bucket_keywords_cover_the_observed_families(project):
+    """桶的关键词取自真实标本的五类理由，每类一条独立样本：让号、共享注册表、
+    收口后被拦、人类临时令、取证。"""
+    _, rdir = project
+    live = [_window("w1", 5, "迁移 118 让号到 121 并解与 dev 的冲突"),
+            _window("w2", 5, "向共享 append-only 账本 decisions.md 追加一条决策"),
+            _window("w3", 5, "残留清单的 PR#457 已并入 dev，属收口遗漏的误报"),
+            _window("w4", 5, "人类令开窗口验收：本分支隔离验收栈"),
+            _window("w5", 5, "走查脚本两处 role 漂移，需要探针看真实 DOM")]
+    _write_history(rdir, live=live)
+    buckets = aifriendly(rdir, now=NOW)["s3"]["buckets"]
+    assert buckets == {"让号": 1, "共享冲突": 1, "收口后": 1, "人类临时令": 1, "取证": 1}
+
+
+# ── S2 协调热点 ─────────────────────────────────────────────────────────
+
+def test_hot_files_from_window_manifests_only(project):
+    """窗口内被多张清单声明的文件才算热点；窗口外的老清单不进来凑数。"""
+    root, rdir = project
+    _manifest(rdir, "R1", ["src/shared/registry.ts", "src/a.ts"])
+    _manifest(rdir, "R2", ["src/shared/registry.ts", "src/b.ts"])
+    _manifest(rdir, "R3", ["src/shared/registry.ts", "src/c.ts"])
+    _manifest(rdir, "R4", ["src/other.ts"])
+    _manifest(rdir, "R9", ["src/shared/registry.ts", "src/old.ts"], age_days=60)
+    d = aifriendly(rdir, now=NOW)
+    assert d["s2"]["hot"] == [("src/shared/registry.ts", 3)]
+    assert "3 张清单 src/shared/registry.ts" in format_aifriendly(d)
+
+
+def test_clash_count_comes_from_blocks(project):
+    _, rdir = project
+    live = _gate_traffic(20) + [_ev("commit_blocked", 3, reason="cross_session_clash"),
+                                _ev("commit_blocked", 2, reason="cross_session_clash")]
+    _write_history(rdir, live=live)
+    assert aifriendly(rdir, now=NOW)["s2"]["clash"] == 2
+
+
+def test_same_file_under_two_path_conventions_is_one_hot_entry(project):
+    """同一个文件的两种写法（相对子仓 / 相对项目根 / 带前导点斜杠）只算一个热点。
+    标本：自仓 plugin.json 两种写法各被 35 张清单声明，数成了两个文件。"""
+    root, rdir = project
+    src = Path(root) / "sub" / "src"
+    src.mkdir(parents=True)
+    (src / "a.ts").write_text("x\n", encoding="utf-8")
+    _manifest(rdir, "R1", ["src/a.ts"], repo="sub")
+    _manifest(rdir, "R2", ["sub/src/a.ts"])
+    _manifest(rdir, "R3", ["./sub/src/a.ts"])
+    assert aifriendly(rdir, now=NOW)["s2"]["hot"] == [("sub/src/a.ts", 3)]
+
+
+def test_leading_dot_of_regress_dir_path_is_kept(project):
+    """清单里写的 .regress/decisions.md 不能被削成 regress/decisions.md（真仓 T 标本）。"""
+    root, rdir = project
+    (Path(rdir) / "decisions.md").write_text("# 决策\n", encoding="utf-8")
+    for mid in ("R1", "R2", "R3"):
+        _manifest(rdir, mid, [".regress/decisions.md"])
+    assert aifriendly(rdir, now=NOW)["s2"]["hot"] == [(".regress/decisions.md", 3)]
+
+
+def test_repo_relative_path_merges_by_unique_suffix(project):
+    """清单相对子仓写、又没有 repo 字段时，从项目根找不到——按路径后缀并到已解析的
+    同名文件上（自仓标本：.zcode-plugin/plugin.json 与带前缀写法各 35 张清单）。"""
+    root, rdir = project
+    conf = Path(root) / "sub" / ".zcode-plugin"
+    conf.mkdir(parents=True)
+    (conf / "plugin.json").write_text("{}", encoding="utf-8")
+    _manifest(rdir, "R1", ["sub/.zcode-plugin/plugin.json"])
+    _manifest(rdir, "R2", ["sub/.zcode-plugin/plugin.json"])
+    _manifest(rdir, "R3", [".zcode-plugin/plugin.json"])
+    assert aifriendly(rdir, now=NOW)["s2"]["hot"] == [("sub/.zcode-plugin/plugin.json", 3)]
+
+
+def test_ambiguous_suffix_is_not_merged(project):
+    """两个包里的同名文件：后缀有两个候选就不替人猜，各数各的。"""
+    root, rdir = project
+    for pkg in ("a", "b"):
+        d = Path(root) / pkg / "src"
+        d.mkdir(parents=True)
+        (d / "index.ts").write_text("x\n", encoding="utf-8")
+    for n in (1, 2, 3):
+        _manifest(rdir, f"Ra{n}", ["a/src/index.ts"])
+        _manifest(rdir, f"Rb{n}", ["b/src/index.ts"])
+        _manifest(rdir, f"Rx{n}", ["src/index.ts"])
+    hot = aifriendly(rdir, now=NOW)["s2"]["hot"]
+    assert sorted(hot) == [("a/src/index.ts", 3), ("b/src/index.ts", 3), ("src/index.ts", 3)]
+
+
+# ── S4 知识层预算 / S5 可读预算 ─────────────────────────────────────────
+
+def test_knowledge_layer_flags(project):
+    """决策账本超体量标「读不完」；入口文件超体量标旗；.regress/README 用反引号
+    点到的文件不存在时点名；模块卡与上下文卡如实报缺。"""
+    root, rdir = project
+    (Path(rdir) / "decisions.md").write_text(
+        "## 一\n" + "x" * 70_000 + "\n## 二\n" + "y" * 70_000 + "\n## 三\n" + "z" * 70_000 + "\n",
+        encoding="utf-8")
+    (Path(root) / "AGENTS.md").write_text("a" * (31 * 1024), encoding="utf-8")
+    (Path(root) / "sub").mkdir()
+    (Path(root) / "sub" / "AGENTS.md").write_text("small", encoding="utf-8")
+    (Path(rdir) / "README.md").write_text(
+        "# .regress/\n先读 `product-context.md`（如果存在）\n另见 `decisions.md`、`product-arch.md`\n"
+        "<!-- generated-by: regress-guard v1.26.1 · 机器生成 -->\n", encoding="utf-8")
+    _manifest(rdir, "R1", ["src/a.ts"])
+    s4 = aifriendly(rdir, now=NOW)["s4"]
+    assert s4["decisions_entries"] == 3
+    assert s4["readme"] == "v1.26.1" and s4["template"]
+    assert s4["dangling"] == ["product-context.md", "product-arch.md"]
+    assert s4["cards"] == (False, False)
+    assert s4["agents"][0] == ("AGENTS.md", 31 * 1024)
+    text = _text(root, rdir)
+    assert "⚠️ 读不完" in text and "AGENTS.md 最大 31KB（AGENTS.md） ⚠️" in text
+    assert "⚠️ 入口文档指向不存在的文件：product-context.md、product-arch.md" in text
+    assert "模块卡缺·上下文卡缺" in text and "清单 1 张" in text
+    assert "已定制" not in text
+
+
+def test_readme_pointers_that_exist_are_not_dangling(project):
+    """入口文档照模板原样、点到的文件都在：没有悬空指针，也不说它已定制。"""
+    root, rdir = project
+    here = os.path.join(LIB, "..", "..", "..", "templates", "regress-dir-readme.md")
+    (Path(rdir) / "README.md").write_text(Path(here).read_text(encoding="utf-8"), encoding="utf-8")
+    (Path(rdir) / "product-context.md").write_text("# 上下文\n", encoding="utf-8")
+    (Path(rdir) / "decisions.md").write_text("# 决策\n", encoding="utf-8")
+    s4 = aifriendly(rdir, now=NOW)["s4"]
+    assert s4["dangling"] == []
+    assert s4["readme"] == s4["template"]
+    assert "入口文档指向不存在" not in _text(root, rdir)
+
+
+def test_pointer_resolved_at_project_root_is_not_dangling(project):
+    """入口文档点到的文件在项目根而不在 .regress/ 下（自仓标本：HANDOFF-current.md）：
+    不算悬空。"""
+    root, rdir = project
+    (Path(root) / "HANDOFF-current.md").write_text("# 交接\n", encoding="utf-8")
+    (Path(rdir) / "README.md").write_text("# .regress/\n交接见 `HANDOFF-current.md`\n", encoding="utf-8")
+    assert aifriendly(rdir, now=NOW)["s4"]["dangling"] == []
+
+
+def test_big_declared_files_listed_with_repo_relative_resolution(project):
+    """只看窗口内清单声明的手写源码：二进制与生成物不算；清单路径相对
+    frontmatter 的 repo 子仓时也解析得到。"""
+    root, rdir = project
+    src = Path(root) / "src"
+    src.mkdir()
+    (src / "big.ts").write_text("line\n" * 1200, encoding="utf-8")
+    (src / "small.ts").write_text("line\n" * 50, encoding="utf-8")
+    (src / "undeclared.ts").write_text("line\n" * 5000, encoding="utf-8")
+    sub = Path(root) / "sub" / "lib"
+    sub.mkdir(parents=True)
+    (sub / "huge.py").write_text("line\n" * 1500, encoding="utf-8")
+    vendor = Path(root) / "public" / "vendor" / "player"
+    vendor.mkdir(parents=True)
+    (vendor / "player.wasm").write_text("line\n" * 85_799, encoding="utf-8")
+    (vendor / "player_wasm.js").write_text("line\n" * 9_068, encoding="utf-8")
+    (vendor / "lock.yaml").write_text("line\n" * 9000, encoding="utf-8")
+    gen = Path(root) / "src" / "gen"
+    gen.mkdir(parents=True)
+    (gen / "api.d.ts").write_text("line\n" * 8000, encoding="utf-8")
+    (gen / "bundle.min.js").write_text("line\n" * 8000, encoding="utf-8")
+    _manifest(rdir, "R1", ["src/big.ts", "src/small.ts"])
+    _manifest(rdir, "R2", ["lib/huge.py"], repo="sub")
+    _manifest(rdir, "R3", ["public/vendor/player/player.wasm", "public/vendor/player/player_wasm.js",
+                           "public/vendor/player/lock.yaml", "src/gen/api.d.ts",
+                           "src/gen/bundle.min.js"])
+    d = aifriendly(rdir, now=NOW)
+    assert d["s5"] == [("sub/lib/huge.py", 1500), ("src/big.ts", 1200)]
+    assert "最大 1500 行 sub/lib/huge.py" in format_aifriendly(d)
+
+
+# ── 盲区行、空样本、只读性、命令行 ────────────────────────────────────────
+
+def test_unmeasured_line_and_sections_always_present(project):
+    """空的治理层：五类标题与未测项都在，样本不足如实说，不崩。"""
+    root, rdir = project
+    d = aifriendly(rdir, now=NOW)
+    assert d["evaluations"] == 0
+    assert d["s1"]["bypass"] is None
+    text = format_aifriendly(d)
+    for needle in ("S1 验证回路", "S2 协调热点", "S3 治理错配", "S4 知识层预算", "S5 可读预算",
+                   "未测量 ≠ 良好", "阳性对照：无拦截记录", "没有 ≥1000 行的"):
+        assert needle in text
+
+
+def test_no_composite_score_in_output(project):
+    """不出总分、不出徽章：读数里只有分项。"""
+    _, rdir = project
+    _write_history(rdir, live=_gate_traffic(30))
+    text = _text(*project)
+    for banned in ("总分", "评分", "得分", "友好度：", "/100"):
+        assert banned not in text
+
+
+def test_report_is_read_only(project, tmp_path):
+    """只读：跑前后项目里每个文件的大小与修改时间都不变。"""
+    root, rdir = project
+    src = Path(root) / "src"
+    src.mkdir()
+    (src / "big.ts").write_text("line\n" * 1500, encoding="utf-8")
+    (Path(rdir) / "decisions.md").write_text("## 一\n内容\n", encoding="utf-8")
+    _manifest(rdir, "R1", ["src/big.ts"])
+    _write_history(rdir, live=_gate_traffic(30) + [_window("w1", 5, "迁移 118 让号到 119")])
+
+    def snapshot():
+        out = {}
+        for dirpath, _dirnames, filenames in os.walk(root):
+            for name in filenames:
+                full = os.path.join(dirpath, name)
+                st = os.stat(full)
+                out[os.path.relpath(full, root)] = (st.st_size, st.st_mtime_ns)
+        return out
+
+    before = snapshot()
+    _text(root, rdir)
+    assert snapshot() == before
+
+
+def test_cli_entry(project):
+    """命令行入口：项目根与 .regress 目录都接受，天数可选。"""
+    root, rdir = project
+    _write_history(rdir, live=_gate_traffic(12))
+    for target in (root, rdir):
+        r = subprocess.run(
+            [sys.executable, os.path.join(LIB, "history.py"), target, "aifriendly", "30"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+        assert r.returncode == 0, r.stderr
+        assert "AI 续作友好度·实测（近 30 天）：门禁评估 12 次" in r.stdout
