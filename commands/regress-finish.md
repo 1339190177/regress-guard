@@ -98,6 +98,10 @@ python3 "<插件路径>/hooks/scripts/lib/journal.py" . digest
   事件（journal add advisor_adoption，adoption ∈ adopted/partial/rejected）——
   与回复中的标注义务同源（回复里写「已咨询第二意见：采纳」，台账里也要有同条），
   采纳率在 /regress-stats 第 10 项可查
+- **升格候选**（v2.8.47 批250，物化阶梯）：跑
+  `python3 "<插件路径>/hooks/scripts/lib/history.py" .regress escalate`——仍复发且累计够多
+  的摩擦，各带一句「写成机器还是改形」的建议；候选非空就在汇报里逐行列出、写明「待人批」。
+  第三次还在开火的摩擦不写成第四段文字；升格改的是项目的机器，人不批不动
 - 全空 → 报告一行「无可沉淀，代谢跳过」——不硬凑
 - 顺带跑 `rules_ledger.py . health`：命中 ≥3 的稳定规律输出「建议固化 skill」卡片
   （🦴 经人批准后用 skill-creator 固化——**自动固化的错误经验会以技能的形式高速复发**）

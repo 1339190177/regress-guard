@@ -1758,6 +1758,8 @@ def aifriendly(regress_dir, days=30, now=None):
         if n is not None and n >= BIG_FILE_LINES:
             sizes.append((os.path.relpath(real, root), n))
     sizes.sort(key=lambda kv: -kv[1])
+    # 榜单为了可读只留前八个；完整的热点集合另给一份——判「相关」时要看全集
+    hot_rows = [(f, n) for f, n in hot.most_common() if n >= HOT_FILE_MIN]
 
     # S3：bypass 窗口理由分桶；同文理由只算一条（重复文本多半是同一件事的例行开窗）
     windows = [w for w in bypass_windows(regress_dir, now=now, recent=None)["recent"]
@@ -1802,7 +1804,7 @@ def aifriendly(regress_dir, days=30, now=None):
                "no_test_runner": next((r for r in control
                                        if r["reason"] == "no_test_runner"), None)},
         "s2": {"clash": reasons.get("cross_session_clash", 0),
-               "hot": [(f, n) for f, n in hot.most_common() if n >= HOT_FILE_MIN][:8],
+               "hot": hot_rows[:8], "hot_all": hot_rows,
                "coord": buckets["让号"] + buckets["共享冲突"]},
         "s3": {"windows": len(windows), "dup": dup, "blank": blank,
                "buckets": dict(buckets), "compound": reasons.get("compound_stage_commit", 0)},
@@ -1909,6 +1911,254 @@ def format_aifriendly(data):
     return "\n".join(lines)
 
 
+# ─── v2.8.47（批250）设计时前馈与物化阶梯 ─────────────────────────────
+# 批249 只让摩擦可见；这里把读数送回两个时刻——agent 做设计的那一刻（按清单前馈）
+# 与沉淀的那一刻（升格候选）。全是「读数→建议」：不写项目代码、不加门禁、不加
+# 每轮注入文案。标本（2026-11-30 只读取证）：真仓 T 的 migrate.test.mjs 被 102 张
+# 清单声明、迁移手工编号反复让号；27 条假设失效只埋不挖（消费方只有 resume 看最近
+# 5 条）；compound_stage_commit 开火 95 次仍复发。
+FEED_MIN_FIRES = 3            # 「仍复发」里累计满这么多次才进设计前馈
+FEED_MIN_BUCKET = 3           # bypass 理由桶满这么多次才进前馈与升格候选
+FEED_ASSUMPTIONS = 20         # 前馈只看地层里最近这么多条假设失效
+ESCALATE_MIN_FIRES = 5        # 升格候选：仍复发且累计满这么多次的拦截原因
+ESCALATE_LOW_FIRES = {"cross_session_clash": 3}   # 并发类开火三次就值得改形
+ESCALATE_HOT_MANIFESTS = 10   # 升格候选：被这么多张清单声明的协调热点
+DESIGN_FEED_UNMEASURED = "候选不是判决——采纳前对照本次现场"
+# 升格候选的路由表：写得成机器的写机器（前馈、lint、守卫测试），写不成的改形；
+# 两样都给不出的归人看。
+ROUTES = (
+    (("compound_stage_commit",), "前馈：提交三步由机器拼现成命令，信息单段多行"),
+    (("message_no_manifest_ref", "message_no_count_claim", "message_count_mismatch",
+      "message_angle_bracket"), "前馈：提交信息由 commitmsg 机器拼"),
+    (("finish_missing", "acceptance_missing", "acceptance_open", "scan_missing",
+      "deepcheck_missing"), "前馈：清单落盘时机器补骨架行"),
+    (("cross_session_clash", "共享冲突"),
+     "改形：中央注册表改分区式登记（每特性一文件，glob 发现）"),
+    (("让号",), "改形：序号类产物用时间戳加随机命名，不用递增整数"),
+    (("收口后",), "改形：清单加 cleanup 段，收口动作在 done 之前有单可依"),
+    (("人类临时令",), "轻量立单通道（待人裁）"),
+)
+HOT_ROUTE = "设计取舍：加行式还是分区式"
+
+
+def route_for(key):
+    for keys, route in ROUTES:
+        if key in keys:
+            return route
+    return "人看"
+
+
+def escalations(regress_dir, days=30, now=None):
+    """升格候选（批250，物化阶梯）——第三次复发的摩擦不写成第四段文字，写成机器或改形。
+
+    候选三源，全部取自 aifriendly 的读数：仍复发且累计够多的拦截原因、够多次的
+    bypass 理由桶、够热的协调热点。每条带一句建议路由（查不到的写「人看」）。
+    只是候选：升格是改项目的机器，比写规律重，成骨要人批（PHILOSOPHY §14），
+    本函数不写任何东西。"""
+    data = aifriendly(regress_dir, days=days, now=now)
+    rows = []
+    for r in data["control"]:
+        floor = ESCALATE_LOW_FIRES.get(r["reason"], ESCALATE_MIN_FIRES)
+        if not r["silent"] and r["fires"] >= floor:
+            rows.append({"kind": "拦截原因", "key": r["reason"], "n": r["fires"],
+                         "last": r["last"], "route": route_for(r["reason"])})
+    for bucket, n in sorted(data["s3"]["buckets"].items(), key=lambda kv: -kv[1]):
+        if n >= FEED_MIN_BUCKET:
+            rows.append({"kind": "bypass 理由", "key": bucket, "n": n,
+                         "last": "", "route": route_for(bucket)})
+    for rel, n in data["s2"]["hot"]:
+        if n >= ESCALATE_HOT_MANIFESTS:
+            rows.append({"kind": "协调热点", "key": rel, "n": n, "last": "", "route": HOT_ROUTE})
+    return {"window_days": days, "rows": rows, "thin": data["evaluations"] < THIN_EVALS}
+
+
+def format_escalations(data):
+    scope = f"近 {data['window_days']} 天"
+    if not data["rows"]:
+        return f"升格候选（{scope}）：无"
+    lines = [f"升格候选（{scope}）：{len(data['rows'])} 条——第三次复发的摩擦不写成第四段文字，"
+             "写成机器或改形；升格须人批，本读数不写项目代码"]
+    if data["thin"]:
+        lines.append(f"  （窗口内门禁评估不足 {THIN_EVALS} 次，拦截原因一侧样本不足，不下结论）")
+    for r in data["rows"]:
+        tail = f"，末次 {r['last']}" if r["last"] else ""
+        lines.append(f"  · {r['kind']} {r['key']} ×{r['n']}{tail} → {r['route']}")
+    return "\n".join(lines)
+
+
+def _read_text(path, limit=2_000_000):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read(limit)
+    except OSError:
+        return ""
+
+
+def _assumption_fossils(regress_dir, limit):
+    """地层里最近的假设失效化石（was→reality→evidence），新的在后。"""
+    out = []
+    try:
+        with open(os.path.join(regress_dir, "journal", "events.jsonl"),
+                  encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(e, dict) and e.get("kind") == "assumption_broken":
+                    out.append(e)
+    except OSError:
+        return []
+    return out[-limit:]
+
+
+def _files_of_manifests(regress_dir, ids):
+    """按清单 id 取清单声明的文件。只在 ids 非空时扫目录，且只解析命中的那几份。"""
+    import glob
+    if not ids:
+        return {}
+    try:
+        from manifest_parser import parse_frontmatter
+    except ImportError:
+        return {}
+    out = {}
+    for path in sorted(glob.glob(os.path.join(regress_dir, "manifests", "*.md"))):
+        m = re.search(r"^id:\s*[\"']?([^\"'\n]+?)[\"']?\s*$", _read_text(path, 4000), flags=re.M)
+        if not m or m.group(1).strip() not in ids:
+            continue
+        try:
+            data = parse_frontmatter(path) or {}
+        except Exception:
+            continue
+        if isinstance(data, dict):
+            out[m.group(1).strip()] = set(_declared_files(data))
+    return out
+
+
+def _materialized(root, regress_dir, fossil, sinks=()):
+    """这条失效的原文有没有进项目的知识沉井：拿 vid、topic 与 reality 的开头当针搜。
+    沉井 = 各级 AGENTS.md、模块卡、ADR，外加调用方给的热点 .md（项目实际在用的账本
+    ——真仓 T 的知识记在踩坑账本与驾驶舱里，不在 AGENTS.md）。凑不出一根够长的针返回
+    None——不替它下结论。按原文搜，改写过的不算命中：关键词启发式，只排序。"""
+    needles = [str(fossil.get(k) or "").strip() for k in ("vid", "topic")]
+    needles.append(str(fossil.get("reality") or "").strip()[:16])
+    needles = [n for n in needles if len(n) >= 6]
+    if not needles:
+        return None
+    import glob
+    paths = [os.path.join(root, rel) for rel, _n in _agents_sizes(root)]
+    paths.append(os.path.join(regress_dir, "product-arch.md"))
+    paths += sorted(glob.glob(os.path.join(regress_dir, "adr", "*.md"))) + list(sinks)
+    return any(any(n in text for n in needles) for text in map(_read_text, paths))
+
+
+def design_feed(regress_dir, manifest_path, days=30, now=None):
+    """设计时前馈（批250）——把项目已知的摩擦按本单改动面筛一遍，给 /regress-plan 4.5 用。
+
+    五段只列与本单相关的：改动面命中的协调热点与大文件、仍复发的拦截原因、相关的
+    假设失效及原文有没有进知识沉井、bypass 理由桶。全部派生自 aifriendly 的读数与
+    地层化石，不新增采集。「相关」三档，热点文件不参与（人人都碰的文件不携带相关性）：
+    出自本单清单 > 文本点到本单的文件 > 出自声明过同一文件的清单。清单找不到返回 None。"""
+    data = aifriendly(regress_dir, days=days, now=now)
+    root = os.path.dirname(os.path.abspath(regress_dir.rstrip("/\\")))
+    if not os.path.isfile(manifest_path):
+        return None
+    try:
+        from manifest_parser import parse_frontmatter
+        fm = parse_frontmatter(manifest_path) or {}
+    except Exception:
+        fm = {}
+    if not isinstance(fm, dict):
+        fm = {}
+    files = _declared_files(fm)
+    hot = dict(data["s2"]["hot_all"])
+    big = dict(data["s5"])
+
+    def _hit(rel, table):
+        if rel in table:
+            return rel
+        hits = [k for k in table if k.endswith("/" + rel)]
+        return hits[0] if len(hits) == 1 else None
+
+    hot_hits = [(k, hot[k]) for k in (_hit(rel, hot) for rel in files) if k]
+    big_hits = [(k, big[k]) for k in (_hit(rel, big) for rel in files) if k]
+    # 热点文件人人都碰，不携带相关性：判「相关」只看本单的其余文件
+    # （标本：首版按「同文件」判，每张清单都声明 plugin.json 与 README，两仓各报 11 条，多数不相关）
+    specific = [rel for rel in files if _hit(rel, hot) is None]
+    names = {os.path.basename(rel.replace("\\", "/")) for rel in specific}
+    names = {n for n in names if len(n) >= 6}
+    sinks = [os.path.join(root, k) for k, _n in data["s2"]["hot"] if k.lower().endswith(".md")]
+    mine = str(fm.get("id") or "")
+    fossils = _assumption_fossils(regress_dir, FEED_ASSUMPTIONS)
+    by_id = _files_of_manifests(regress_dir, {str(f.get("manifest_id") or "") for f in fossils})
+    related = []
+    for f in fossils:
+        was, reality = str(f.get("was") or "").strip(), str(f.get("reality") or "").strip()
+        if not was and not reality:
+            continue
+        src_id = str(f.get("manifest_id") or "")
+        if mine and src_id == mine:
+            rank, basis = 0, "本单清单"
+        else:
+            text = " ".join(str(f.get(k) or "") for k in ("topic", "vid", "was", "reality", "evidence"))
+            named = sorted(n for n in names if n in text)
+            src = by_id.get(src_id, set())
+            shared = sorted(n for n in names if n not in named
+                            and any(os.path.basename(s.replace("\\", "/")) == n for s in src))
+            if named:
+                rank, basis = 1, "文本点名 " + "、".join(named)
+            elif shared:
+                rank, basis = 2, "同文件 " + "、".join(shared)
+            else:
+                continue
+        related.append({"rank": rank, "basis": basis, "manifest_id": src_id,
+                        "ts": str(f.get("ts") or "")[:10], "was": was, "reality": reality,
+                        "materialized": _materialized(root, regress_dir, f, sinks)})
+    related.sort(key=lambda a: (a["rank"], -int(a["ts"].replace("-", "") or 0)))
+    return {"manifest": os.path.basename(manifest_path), "window_days": days,
+            "files": len(files), "hot": hot_hits, "big": big_hits,
+            "recurring": [{"reason": r["reason"], "fires": r["fires"], "last": r["last"]}
+                          for r in data["control"]
+                          if not r["silent"] and r["fires"] >= FEED_MIN_FIRES][:5],
+            "assumptions": related,
+            "buckets": {k: v for k, v in sorted(data["s3"]["buckets"].items(),
+                                                key=lambda kv: -kv[1]) if v >= FEED_MIN_BUCKET},
+            "thin": data["evaluations"] < THIN_EVALS, "note": DESIGN_FEED_UNMEASURED}
+
+
+def format_design_feed(data):
+    m = data["manifest"]
+    lines = [f"设计前馈（{m}，近 {data['window_days']} 天）：改动面 {data['files']} 个文件"]
+    if not data["files"]:
+        lines.append("  清单里没有可读的改动点——前馈无从筛起")
+    if data["hot"]:
+        lines.append(f"  协调热点：命中 {len(data['hot'])} 个——"
+                     + "、".join(f"{k} ×{n}" for k, n in data["hot"])
+                     + "（/regress-plan 4.8 协调取舍必答：加行式还是分区式）")
+    else:
+        lines.append("  协调热点：无")
+    if data["big"]:
+        lines.append("  大文件：" + "、".join(f"{k} {n} 行" for k, n in data["big"]) + "（设计取舍里答拆不拆）")
+    if data["recurring"]:
+        lines.append(f"  仍复发的摩擦（≥{FEED_MIN_FIRES} 次）："
+                     + "、".join(f"{r['reason']} ×{r['fires']}" for r in data["recurring"]))
+    if data["buckets"]:
+        lines.append(f"  bypass 理由桶（≥{FEED_MIN_BUCKET} 次）："
+                     + "、".join(f"{k} {v}" for k, v in data["buckets"].items()))
+    if data["assumptions"]:
+        lines.append(f"  相关的假设失效：{len(data['assumptions'])} 条——逐条对照本单设计")
+        for a in data["assumptions"][:6]:
+            mark = {True: "原文已见于知识文件",
+                    False: "原文未见于知识文件（按原文搜，改写过的不算）",
+                    None: "无法判定（没有可搜的原文）"}[a["materialized"]]
+            lines.append(f"     · {a['manifest_id'] or '无清单'}（{a['ts']}，{a['basis']}）："
+                         f"{a['was'][:40]} → {a['reality'][:60]}｜{mark}")
+    if data["thin"]:
+        lines.append(f"  （窗口内门禁评估不足 {THIN_EVALS} 次，摩擦一侧样本不足，不下结论）")
+    lines.append("  " + data["note"])
+    return "\n".join(lines)
+
+
 def _resolve_regress_dir(path):
     """命令行入口同时接受项目根与 .regress 目录（批238）。
 
@@ -1949,7 +2199,18 @@ if __name__ == "__main__":
         print(format_planboard(regress_dir))
     elif cmd == "aifriendly":
         # 批249：AI 续作友好度·实测——五类读数加阳性对照，只聚合不判断
-        print(format_aifriendly(aifriendly(
+        if len(sys.argv) > 3 and sys.argv[3] == "--from-manifest":
+            # 批250：按清单筛的设计时前馈（/regress-plan 4.5）；路径相对当前目录
+            path = sys.argv[4] if len(sys.argv) > 4 else ""
+            feed = design_feed(regress_dir, path) if path and os.path.isfile(path) else None
+            print(format_design_feed(feed) if feed
+                  else f"设计前馈：找不到清单 {path or '（未给路径）'}")
+        else:
+            print(format_aifriendly(aifriendly(
+                regress_dir, days=int(sys.argv[3]) if len(sys.argv) > 3 else 30)))
+    elif cmd == "escalate":
+        # 批250：升格候选——物化阶梯；只列候选，不写项目代码
+        print(format_escalations(escalations(
             regress_dir, days=int(sys.argv[3]) if len(sys.argv) > 3 else 30)))
     if cmd == "summary":
         s = summarize(regress_dir)

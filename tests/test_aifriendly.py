@@ -15,7 +15,8 @@ import pytest
 LIB = os.path.join(os.path.dirname(__file__), "..", "hooks", "scripts", "lib")
 sys.path.insert(0, LIB)
 
-from history import aifriendly, format_aifriendly  # noqa: E402
+from history import (BYPASS_BUCKETS, ROUTES, aifriendly, design_feed, escalations,  # noqa: E402
+                     format_aifriendly, format_design_feed, format_escalations)
 
 NOW = datetime(2026, 11, 30, 20, 0, 0)
 
@@ -410,3 +411,243 @@ def test_cli_entry(project):
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
         assert r.returncode == 0, r.stderr
         assert "AI 续作友好度·实测（近 30 天）：门禁评估 12 次" in r.stdout
+
+
+# ─── 批250：升格候选（物化阶梯）与设计时前馈 ─────────────────────────────
+
+def _fossil(mid, was, reality, vid="", topic="", evidence="", ts="2026-11-20T10:00:00"):
+    return {"ts": ts, "kind": "assumption_broken", "manifest_id": mid, "vid": vid,
+            "topic": topic, "was": was, "reality": reality, "evidence": evidence}
+
+
+def _journal(rdir, rows):
+    (Path(rdir) / "journal").mkdir(exist_ok=True)
+    (Path(rdir) / "journal" / "events.jsonl").write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+
+
+def _rows(data):
+    return [(r["kind"], r["key"], r["n"], r["route"]) for r in data["rows"]]
+
+
+def test_escalations_route_each_candidate(project):
+    """三源候选各带一句建议路由：够多的仍复发拦截原因、够多次的 bypass 理由桶、够热的
+    协调热点；查不到路由的写「人看」；已静默的不算候选。"""
+    _, rdir = project
+    live = [_ev("commit_blocked", 2, reason="compound_stage_commit") for _ in range(6)]
+    live += [_ev("commit_blocked", 2, reason="cross_session_clash") for _ in range(3)]
+    live += [_ev("commit_blocked", 2, reason="some_unknown_reason") for _ in range(5)]
+    live += [_window("w1", 3, "迁移 118 让号到 119"),
+             _window("w2", 3, "迁移 119 让号到 121"),
+             _window("w3", 3, "回调 112 被 110 占用")]
+    archive = [_ev("commit_blocked", 40 + i, reason="no_test_runner") for i in range(30)]
+    archive += [_ev("commit_passed", 10 - i % 9, runner="jest") for i in range(30)]
+    _write_history(rdir, live=live, archive=archive)
+    for n in range(10):
+        _manifest(rdir, f"R{n}", ["src/shared/registry.ts"])
+    data = escalations(rdir, now=NOW)
+    assert _rows(data) == [
+        ("拦截原因", "compound_stage_commit", 6, "前馈：提交三步由机器拼现成命令，信息单段多行"),
+        ("拦截原因", "some_unknown_reason", 5, "人看"),
+        ("拦截原因", "cross_session_clash", 3, "改形：中央注册表改分区式登记（每特性一文件，glob 发现）"),
+        ("bypass 理由", "让号", 3, "改形：序号类产物用时间戳加随机命名，不用递增整数"),
+        ("协调热点", "src/shared/registry.ts", 10, "设计取舍：加行式还是分区式"),
+    ]
+    text = format_escalations(data)
+    assert "升格须人批，本读数不写项目代码" in text
+    assert "· 拦截原因 compound_stage_commit ×6，末次 2026-11-28T12:00 → 前馈" in text
+    assert "· bypass 理由 让号 ×3 → 改形" in text
+
+
+def test_escalations_respect_thresholds_and_say_so_when_empty(project):
+    """累计不够多的不列：compound_stage_commit 四次（门槛五）、同文理由去重后一个桶
+    （门槛三）、被九张清单声明的文件（门槛十）；什么都没有就说无。"""
+    _, rdir = project
+    live = [_ev("commit_blocked", 2, reason="compound_stage_commit") for _ in range(4)]
+    live += [_window("w1", 3, "迁移 118 让号到 119"), _window("w2", 3, "迁移 118 让号到 119")]
+    _write_history(rdir, live=live)
+    for n in range(9):
+        _manifest(rdir, f"R{n}", ["src/shared/registry.ts"])
+    assert escalations(rdir, now=NOW)["rows"] == []
+    assert format_escalations(escalations(rdir, now=NOW)) == "升格候选（近 30 天）：无"
+
+
+def test_escalations_low_threshold_is_only_for_concurrency(project):
+    """并发类开火三次就值得改形；别的形式类要到五次。"""
+    _, rdir = project
+    live = ([_ev("commit_blocked", 2, reason="finish_missing") for _ in range(3)]
+            + [_ev("commit_blocked", 2, reason="cross_session_clash") for _ in range(3)])
+    _write_history(rdir, live=live)
+    assert [r["key"] for r in escalations(rdir, now=NOW)["rows"]] == ["cross_session_clash"]
+
+
+def test_route_table_keys_all_exist():
+    """路由表的键不许写错：拦截原因必须在门禁登记表里，理由桶必须在分桶表里；
+    对不上的键归「人看」。"""
+    from gate_registry import GATES
+    from history import route_for
+    bucket_names = {name for name, _keys in BYPASS_BUCKETS} | {"其他"}
+    for keys, _route in ROUTES:
+        for key in keys:
+            assert key in GATES or key in bucket_names, key
+    assert route_for("不存在的键") == "人看"
+
+
+def test_design_feed_lists_hot_and_big_files_of_this_manifest(project):
+    """前馈只看本单改动面：命中的协调热点与大文件列出来，没命中的不列。"""
+    root, rdir = project
+    src = Path(root) / "src"
+    (src / "shared").mkdir(parents=True)
+    (src / "shared" / "registry.ts").write_text("line\n" * 1200, encoding="utf-8")
+    (src / "small.ts").write_text("x\n", encoding="utf-8")
+    for n in range(3):
+        _manifest(rdir, f"R{n}", ["src/shared/registry.ts"])
+    target = _manifest(rdir, "RT", ["src/shared/registry.ts", "src/small.ts"])
+    d = design_feed(rdir, str(target), now=NOW)
+    assert d["files"] == 2
+    assert d["hot"] == [("src/shared/registry.ts", 4)]
+    assert d["big"] == [("src/shared/registry.ts", 1200)]
+    text = format_design_feed(d)
+    assert "协调热点：命中 1 个——src/shared/registry.ts ×4" in text
+    assert "协调取舍必答：加行式还是分区式" in text
+    assert "大文件：src/shared/registry.ts 1200 行" in text
+    assert text.rstrip().endswith("候选不是判决——采纳前对照本次现场")
+
+
+def test_design_feed_resolves_paths_the_same_way_the_sensor_does(project):
+    """清单相对子仓写路径时，按唯一后缀命中热点与大文件。"""
+    root, rdir = project
+    sub = Path(root) / "sub" / "lib"
+    sub.mkdir(parents=True)
+    (sub / "huge.py").write_text("line\n" * 1500, encoding="utf-8")
+    for n in range(3):
+        _manifest(rdir, f"R{n}", ["lib/huge.py"], repo="sub")
+    target = _manifest(rdir, "RT", ["lib/huge.py"], repo="sub")
+    d = design_feed(rdir, str(target), now=NOW)
+    assert d["hot"] == [("sub/lib/huge.py", 4)]
+    assert d["big"] == [("sub/lib/huge.py", 1500)]
+
+
+def test_design_feed_filters_recurring_and_buckets(project):
+    """仍复发的摩擦满三次才列；理由桶满三次才列。"""
+    _, rdir = project
+    live = ([_ev("commit_blocked", 2, reason="compound_stage_commit") for _ in range(3)]
+            + [_ev("commit_blocked", 2, reason="finish_missing") for _ in range(2)]
+            + [_window("w1", 3, "迁移 118 让号到 119"), _window("w2", 3, "迁移 119 让号到 121"),
+               _window("w3", 3, "迁移 121 让号到 126"), _window("w4", 3, "整理一下"),
+               _window("w5", 3, "再整理一下")])
+    _write_history(rdir, live=live)
+    target = _manifest(rdir, "RT", ["src/a.ts"])
+    d = design_feed(rdir, str(target), now=NOW)
+    assert [(r["reason"], r["fires"]) for r in d["recurring"]] == [("compound_stage_commit", 3)]
+    assert d["buckets"] == {"让号": 3}
+
+
+def test_design_feed_assumptions_ranked_and_hot_files_do_not_count(project):
+    """"相关"三档：出自本单清单 > 文本点到本单的文件 > 出自声明过同一文件的清单。
+    热点文件人人都碰，不拿来判相关；was 与 reality 都空的化石跳过。"""
+    root, rdir = project
+    _manifest(rdir, "RT", ["src/history.py", "src/plugin.json"])
+    _manifest(rdir, "R9", ["src/history.py"])
+    for n in range(3):
+        _manifest(rdir, f"Rh{n}", ["src/plugin.json"])
+    _journal(rdir, [
+        _fossil("RT", "先 initialize 后 migrate", "空库上必须先 migrate", ts="2026-11-29T10:00:00"),
+        _fossil("RX", "旧想法", "新事实：history.py 的读法变了"),
+        _fossil("R9", "实验档只在仓内", "档自批108 起在工作区"),
+        _fossil("Rh1", "提到 plugin.json 的旧想法", "关于 plugin.json 的新事实"),
+        _fossil("RT", "", ""),
+    ])
+    d = design_feed(rdir, str(Path(rdir) / "manifests" / "RT.md"), now=NOW)
+    assert [(a["rank"], a["basis"], a["manifest_id"]) for a in d["assumptions"]] == [
+        (0, "本单清单", "RT"), (1, "文本点名 history.py", "RX"), (2, "同文件 history.py", "R9")]
+    assert "RT（2026-11-29，本单清单）" in format_design_feed(d)
+
+
+def test_design_feed_materialized_searches_entry_docs_and_hot_ledgers(project):
+    """原文进了入口文档或热点账本算已见于；按原文搜，改写过的不算；凑不出可搜的原文
+    不下结论。"""
+    root, rdir = project
+    (Path(root) / "AGENTS.md").write_text(
+        "# 约定\n空库上 initialize 依赖迁移建表，无法先于 migrate\n", encoding="utf-8")
+    (Path(root) / "docs").mkdir()
+    (Path(root) / "docs" / "ledger.md").write_text(
+        "# 账本\n取证走合成 DOM 与真实浏览器两种\n", encoding="utf-8")
+    for n in range(3):
+        _manifest(rdir, f"Rl{n}", ["docs/ledger.md"])
+    _manifest(rdir, "RT", ["src/a.ts"])
+    _journal(rdir, [
+        _fossil("RT", "先 initialize 后 migrate", "空库上 initialize 依赖迁移建表，无法先于 migrate"),
+        _fossil("RT", "合成 DOM 即可", "取证走合成 DOM 与真实浏览器两种"),
+        _fossil("RT", "旧", "这句话在任何知识文件里都没有出现过"),
+        _fossil("RT", "旧", "短"),
+    ])
+    d = design_feed(rdir, str(Path(rdir) / "manifests" / "RT.md"), now=NOW)
+    assert [a["materialized"] for a in d["assumptions"]] == [True, True, False, None]
+    text = format_design_feed(d)
+    assert "原文已见于知识文件" in text
+    assert "原文未见于知识文件（按原文搜，改写过的不算）" in text
+    assert "无法判定（没有可搜的原文）" in text
+
+
+def test_design_feed_missing_manifest_and_read_only(project):
+    """清单找不到返回 None；跑前馈不改项目里任何文件。"""
+    root, rdir = project
+    (Path(root) / "src").mkdir()
+    (Path(root) / "src" / "a.ts").write_text("x\n" * 1500, encoding="utf-8")
+    _manifest(rdir, "RT", ["src/a.ts"])
+    _journal(rdir, [_fossil("RT", "旧", "新事实关于 src/a.ts 的读法")])
+    _write_history(rdir, live=[_ev("commit_blocked", 2, reason="compound_stage_commit"),
+                               _window("w1", 3, "迁移 118 让号到 119")])
+    assert design_feed(rdir, str(Path(rdir) / "manifests" / "nope.md"), now=NOW) is None
+
+    def snapshot():
+        out = {}
+        for dirpath, _dirnames, filenames in os.walk(root):
+            for name in filenames:
+                full = os.path.join(dirpath, name)
+                st = os.stat(full)
+                out[os.path.relpath(full, root)] = (st.st_size, st.st_mtime_ns)
+        return out
+
+    before = snapshot()
+    d = design_feed(rdir, str(Path(rdir) / "manifests" / "RT.md"), now=NOW)
+    assert d["big"] == [("src/a.ts", 1500)] and len(d["assumptions"]) == 1
+    format_design_feed(d)
+    escalations(rdir, now=NOW)
+    assert snapshot() == before
+
+
+def test_hot_all_is_not_truncated_while_the_board_is(project):
+    """榜单为了可读只留前八个；完整的热点集合不截断——判「相关」要看全集。"""
+    _, rdir = project
+    for n in range(12):
+        for prefix in ("Ra", "Rb", "Rc"):
+            _manifest(rdir, f"{prefix}{n}", [f"src/f{n}.ts"])
+    d = aifriendly(rdir, now=NOW)
+    assert len(d["s2"]["hot"]) == 8
+    assert len(d["s2"]["hot_all"]) == 12
+
+
+def test_cli_escalate_and_design_feed(project):
+    """两个命令行入口：escalate 出升格候选；aifriendly --from-manifest 出设计前馈，
+    清单找不到如实说。"""
+    root, rdir = project
+    _write_history(rdir, live=[_ev("commit_blocked", 2, reason="compound_stage_commit")
+                               for _ in range(6)])
+    target = _manifest(rdir, "RT", ["src/a.ts"])
+
+    def run(*args):
+        return subprocess.run([sys.executable, os.path.join(LIB, "history.py"), *args],
+                              capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=60)
+
+    r = run(root, "escalate", "30")
+    assert r.returncode == 0, r.stderr
+    assert "升格候选（近 30 天）：1 条" in r.stdout
+    r = run(root, "aifriendly", "--from-manifest", str(target))
+    assert r.returncode == 0, r.stderr
+    assert "设计前馈（RT.md，近 30 天）：改动面 1 个文件" in r.stdout
+    r = run(root, "aifriendly", "--from-manifest", str(Path(rdir) / "manifests" / "nope.md"))
+    assert r.returncode == 0, r.stderr
+    assert "找不到清单" in r.stdout
