@@ -417,12 +417,15 @@ def run_tests(project_dir, timeout=None, extra_args=None):
         output = proc.stdout + proc.stderr
         exit_code = proc.returncode
     except subprocess.TimeoutExpired:
+        # 批253 A3：timed_out 显式标记——0/0/0 的失败分支要区分「超时」与
+        # 「真用例失败」，话术和原因码都不同（runner_no_result）。
         return {
             "runner": runner, "status": "fail",
             "total": 0, "passed": 0, "failed": 0,
             "duration_ms": timeout * 1000,
             "failures": [{"test": "(timeout)", "message": f"Tests timed out after {timeout}s"}],
-            "raw_snippet": ""
+            "raw_snippet": "",
+            "timed_out": True, "exit_code": None, "raw_tail": "",
         }
     except FileNotFoundError:
         return {
@@ -457,6 +460,11 @@ def run_tests(project_dir, timeout=None, extra_args=None):
         # 批157：并行状态透传（"auto"/"workers:N"/"unavailable"）——
         # unavailable 也带（诚实面：请求了但没跑成并行，事件可查）
         result["parallel"] = _par_state
+    # 批253 A3：exit_code/raw_tail 透传——门禁 runner_no_result 原因码要
+    # 报「退出码 X／是否超时」并附 runner 输出末 20 行；真用例失败不受影响。
+    result["exit_code"] = exit_code
+    result["timed_out"] = False
+    result["raw_tail"] = (output or "")[-2000:]
     return result
 
 

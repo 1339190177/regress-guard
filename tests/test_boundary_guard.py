@@ -1182,3 +1182,150 @@ def test_fail_closed_block_is_journaled(tmp_path):
                        text=True, encoding="utf-8", errors="replace", env=env, timeout=10)
     assert r.returncode == 2
     assert [(e["kind"], e["cls"]) for e in _journal(proj)] == [("boundary_blocked", "fail_closed")]
+
+
+# ─── 批253 A5：重定向判定按 shlex 词元（引号内任何字符不参与） ──────────────
+# 通途 2026-12-01 实测：旧正则把命令文本里的 `->`、含 \" 的转义引号串、`-e {}`、
+# `printf %s` 误判成重定向目标，一天拦 91 次 Bash、至少 9 条误拦。
+
+_BG = None
+
+
+def _bg():
+    global _BG
+    if _BG is None:
+        sys.path.insert(0, os.path.abspath(os.path.join(
+            os.path.dirname(__file__), "..", "hooks", "scripts")))
+        import boundary_guard as m
+        _BG = m
+    return _BG
+
+
+_A5_NOT_TARGETS = [
+    # 不判写目标（引号内 -> / > / 转义引号串不参与）
+    'python3 -c \'print("%s" % (a,))\'',
+    'echo "->" in x',
+    "perl -ne 'if($s=~/REGRESS-(?:\\d{6}|x)/){my $id=$&}'",
+    "awk '$2+0 >= 1796 {print}'",
+    'echo "a -> b"',
+    'grep -e "x > y" f',
+    'python3 j.py \'{"a": "x > y"}\'',
+    'printf %s "hello"',
+    "node -e '{\"k\": \"a > b\"}'",
+    'git log --format="%s -> %h"',
+    "cmd 2>&1",
+]
+
+
+_A5_IS_TARGETS = [
+    # 仍判写目标（未加引号的重定向词元 + 目标词；引号目标剥壳）
+    ("cat > f", ["f"]),
+    ("cmd >> f", ["f"]),
+    ("2> err", ["err"]),
+    ("2>err.log", ["err.log"]),
+    ("&> all", ["all"]),
+    ('cat > "my file"', ["my file"]),
+    ("cat >'q f'", ["q f"]),
+    ("ls | tee f", ["f"]),
+    ("python3 tool.py 2> err.log", ["err.log"]),
+]
+
+
+@pytest.mark.parametrize("cmd", _A5_NOT_TARGETS)
+def test_a5_quoted_text_is_not_write_target(cmd):
+    """引号内的 ->/> 与转义引号串不产出写目标（词元化判定）。"""
+    assert _bg()._seg_write_targets(cmd) == set(), cmd
+
+
+@pytest.mark.parametrize("cmd,want", _A5_IS_TARGETS)
+def test_a5_real_redirection_still_target(cmd, want):
+    """真重定向（含引号目标、fd 前缀相对路径）仍判写目标。"""
+    got = _bg()._seg_write_targets(cmd)
+    assert all(w in got for w in want), f"{cmd} -> {got}"
+
+
+def test_a5_unquoted_arrow_is_bash_redirection(tmp_path):
+    """未加引号的 `echo a -> b` 在 bash 本就是重定向——判写目标是正确的
+    （planning 边界内拦）；引号内的 `echo "a -> b"` 放行。"""
+    proj = make_project(tmp_path, status="planning")
+    assert run_bash_guard(proj, 'echo "a -> b"').returncode == 0
+    assert run_bash_guard(proj, "echo a -> b").returncode == 2
+
+
+def test_a5_stderr_abs_log_not_extracted(tmp_path):
+    """v1.92.2 取舍保留：fd 前缀重定向到绝对路径（stderr 日志）不提取。"""
+    proj = make_project(tmp_path, status="in-progress")
+    assert run_bash_guard(
+        proj, "python3 tool.py 2> /tmp/err.log").returncode == 0
+
+
+def test_a5_unclosed_quote_falls_back_to_regex(tmp_path):
+    """引号未闭合 → shlex 抛 ValueError → 回退旧正则路径，不开口子
+    （旧路径对裸 > 仍判真重定向）。"""
+    m = _bg()
+    got = m._seg_write_targets("echo 'unclosed > f")
+    assert "f" in got
+
+
+def test_a5_split_segments_keeps_quotes_whole():
+    """引号感知切段：引号串里的 ; && || 不切段（re.split 会切断单引号串，
+    shlex 引号状态残缺后回退旧正则=误拦原样保留——回放 #33/#34/#50/#95 根因）。"""
+    m = _bg()
+    body = "echo 'a; b' && node -e 'x(\"->\") in y; z' ; tail f"
+    segs = m._split_segments(body)
+    assert len(segs) == 3, segs
+    assert "a; b" in segs[0]
+    assert 'x("->") in y; z' in segs[1]
+
+
+def test_a5_boundary_replay_reports_changes(tmp_path):
+    """回放脚本机制：新旧实现对已知误拦样本判定不同、对真写样本判定一致。
+    误拦样本须是「引号串内含分隔符」形态——旧 re.split 把单/双引号串从中间
+    切断后引号失衡，载荷里的 `->` 才裸露成假目标（通途回放 #33 的形态）。"""
+    sys.path.insert(0, os.path.abspath(os.path.join(
+        os.path.dirname(__file__), "..", "scripts")))
+    import boundary_replay as br
+    samples = [
+        'node -e "const a = 1; foo(a -> b)"',  # 引号串内有 ; + ->：旧误判，新放行
+        "echo hi > out.txt",                    # 真写：两版一致（不在变化清单）
+    ]
+    changes, total = br.replay(samples, str(tmp_path))
+    assert total == 2
+    assert {c["index"] for c in changes} == {1}
+    assert changes[0]["new"] == []
+    d = str(tmp_path)
+    assert any(p.endswith("out.txt")
+               for p in br._extract_old("echo hi > out.txt", d))
+    assert any(p.endswith("out.txt") for p in
+               br.bg.extract_write_targets("echo hi > out.txt", d))
+
+
+def test_a5_numeric_arg_before_redirect_is_fd1_write(tmp_path):
+    """回放 #89 回归钉：`--port 3012 >/tmp/x.log` 的 3012 是参数（数字与 >
+    之间有空白），`>` 是 fd1 重定向——真写必须提取，不得误当 fd 前缀豁免。
+    紧贴形态（`2>err.log`）才是 io_number，走 v1.92.2 绝对路径豁免。"""
+    m = _bg()
+    assert "/tmp/x.log" in m._seg_write_targets(
+        "pnpm exec next start --port 3012 >/tmp/x.log")
+    assert "/tmp/a.log" in m._seg_write_targets(
+        "java -Xmx2g -jar a.jar > /tmp/a.log 2>&1")
+    assert m._seg_write_targets("python3 tool.py 2> /tmp/err.log") == set()
+
+
+def test_a5_combined_fd_dup_then_abs_log(tmp_path):
+    """review54 #3①：`cmd 2>&1>/tmp/out.log` 连写——`&1` 是流复制目标，
+    `1>` 不得标 fd 哨兵（lookbehind 排 &）；只提取真目标 /tmp/out.log。"""
+    m = _bg()
+    assert m._seg_write_targets("cmd 2>&1>/tmp/out.log") == {"/tmp/out.log"}
+
+
+def test_a5_readwrite_and_noclobber_are_targets(tmp_path):
+    """review54 #3②：`<>`（读写）与 `>|`（noclobber 强制覆盖）是真写——
+    旧正则判、词元正则必须等宽覆盖，否则冻结区写入放行回归。"""
+    proj = make_project(tmp_path, status="planning")
+    assert run_bash_guard(proj, "cmd <> src/auth/login.ts").returncode == 2
+    assert run_bash_guard(proj, "cmd >| src/auth/login.ts").returncode == 2
+    assert _bg()._seg_write_targets("cmd <> src/auth/login.ts") == {
+        "src/auth/login.ts"}
+    assert _bg()._seg_write_targets("cmd >| src/auth/login.ts") == {
+        "src/auth/login.ts"}

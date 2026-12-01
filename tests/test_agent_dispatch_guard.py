@@ -420,15 +420,14 @@ def test_denied_dispatch_is_journaled(tmp_path):
     assert evs and evs[-1]["kind"] == "agent_dispatch" and evs[-1]["denied"] is True
 
 
-# ─── 批252：review-54 派发自动附探针审法（inject_review_probes 缺省真）──
+# ─── 批252→批253 A7：review-54 派发自动附审查范围与预算（inject_review_probes
+# 缺省真；批253 把前置审法替换为「演练归实现方 + 40 步预算」版）──
 
-_BRIEF = ("提交前审查。对象是暂存差异。先别急着读差异：①在隔离的临时目录里（HOME、"
-          "TMPDIR 重定向），用真实数据的副本把完整流程跑一遍；②清单里每条不变量写一条"
-          "探针并实跑，再看它在改动前的代码上会不会红；③对抗场景六类逐项试：错误顺序、"
-          "坏输入（空值、类型错、截断）、文件或状态丢失、并发、重复执行、中断后恢复；"
-          "④然后才读差异，核调用方与测试缺口。回报：结论一行（可提交／修后可提交／打回）；"
-          "发现按高、中、低列出 文件:行号、触发条件、复现命令；最后列出你跑过的探针清单。"
-          "不改任何文件，不碰真实目录。")
+_BRIEF = ("【审查范围与预算｜review-54】演练归实现方：不自行搭建隔离副本演练、不跑六类对抗；"
+          "只核对实现方留在清单 rehearsal.evidence 的证据是否自洽（可复跑其中不超过 60 秒的"
+          "机器探针），再读 diff 与直接关联测试、被改导出的调用方。读文件先 rg 定位再按行段读，"
+          "不整读超过 400 行的文件；看日志先 tail／rg，不回显整份。40 步内收尾：到限按已确认"
+          "内容出结论，未看的写进「未能确认」。")
 
 
 def test_review_probe_brief_verbatim():
@@ -436,6 +435,14 @@ def test_review_probe_brief_verbatim():
     m = _load()
     assert m.REVIEW_PROBE_BRIEF == _BRIEF
     assert "\n" not in m.REVIEW_PROBE_BRIEF, "探针审法是单行整段"
+
+
+def test_review_probe_brief_key_phrases():
+    """批253 A7 验收：范围与预算的关键词在场，旧审法的演练指引退场。"""
+    m = _load()
+    assert "不自行搭建隔离副本演练" in m.REVIEW_PROBE_BRIEF
+    assert "40 步内收尾" in m.REVIEW_PROBE_BRIEF
+    assert "隔离副本演练→" not in m.REVIEW_PROBE_BRIEF
 
 
 def test_review54_injection_appends_probe_brief(tmp_path):
@@ -447,8 +454,10 @@ def test_review54_injection_appends_probe_brief(tmp_path):
     head = _injected(_run(p, _payload(original, subagent_type="review-54")),
                      original)
     assert _BRIEF in head and head.rstrip("\n").endswith(_BRIEF)
-    (line,) = [ln for ln in head.splitlines() if "提交前审查" in ln]
+    (line,) = [ln for ln in head.splitlines() if "审查范围与预算" in ln]
     assert line == _BRIEF, "探针审法是单独一行"
+    assert "不自行搭建隔离副本演练" in head and "40 步内收尾" in head
+    assert "隔离副本演练→" not in head
     assert head.index("验收边界（R9）") < head.index(_BRIEF), "在原注入之后"
     text = _prompt(_run(p, _payload(original, subagent_type="review-54"))[1])
     assert text.endswith(original), "原任务说明仍逐字在尾部"

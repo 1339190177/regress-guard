@@ -15,6 +15,12 @@ cached/cache_key），TTL 收窄 4h 兜环境漂移窗。
 入键，否则写缓存即改键、永不命中（死循环）。只缓存通过结果（失败前必改树，
 fail 条目无消费者）。任何异常 = 旁路，行为与无缓存完全一致（缓存是增强不是
 依赖）。
+
+批253 A4 演进：074 的「与暂存态解耦」在预检场景下反成漏洞——测试跑的是工作
+树、提交的是暂存区，预检落缓存后暂存区再动，正式提交的对象已不是验证过的那
+批文件。cache_key 在 tree_key 之外并入三项：暂存区指纹（ls-files -s）、
+test_runner 配置段规范化 JSON、守卫版本号；TTL 默认 240→120 分钟。旧键条目
+自然失配（键域变了），无迁移需要。
 """
 import hashlib
 import json
@@ -23,7 +29,7 @@ import subprocess
 import time
 
 _CACHE_FILE = "test-cache.jsonl"
-_DEFAULT_TTL_MIN = 240   # 顾问：24h→4h（覆盖分钟级重试窗，收窄环境漂移暴露）
+_DEFAULT_TTL_MIN = 120   # 批253 A4：4h→2h（预检→正式提交的窗是分钟级；漂移面收窄）
 _MAX_ENTRIES = 50
 
 
@@ -34,6 +40,75 @@ def _cfg(project_dir):
             return json.load(f).get("test_cache") or {}
     except Exception:
         return {}
+
+
+def _guard_version():
+    """守卫版本号（批253 A4 键成分之三）：门禁升级后旧通过结果不再回放。
+
+    读 plugin.json（源码布局：lib/ 上**四级**即插件根——lib→scripts→hooks→
+    根；review54-2.8.50 #2：少一层拼出 hooks/.zcode-plugin/plugin.json，
+    隔离 HOME 下返回 unknown、真实 HOME 下误读已装副本的 .source）；已装
+    布局读 install.sh 落的 .source 戳（source_version=）。与
+    pre_commit_guard._running_version 同构（不互相 import：lib 层被
+    pre_commit 引用，反向会循环）。"""
+    try:
+        pj = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
+            os.path.dirname(os.path.abspath(__file__))))),
+            ".zcode-plugin", "plugin.json")
+        with open(pj, encoding="utf-8") as f:
+            return str(json.load(f).get("version") or "unknown")
+    except Exception:
+        pass
+    try:
+        meta = os.path.join(os.path.expanduser("~/.zcode"),
+                            "regress-guard-hooks", ".source")
+        with open(meta, encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("source_version="):
+                    return line.split("=", 1)[1].strip() or "unknown"
+    except Exception:
+        pass
+    return "unknown"
+
+
+def _staged_fingerprint(project_dir):
+    """暂存区指纹（批253 A4 键成分之一）：git ls-files -s 全输出的哈希。
+
+    测试跑的是工作树、提交的是暂存区——预检落缓存后暂存区再动（add/stash），
+    正式提交的对象已不是预检时验证过的那批文件。取不到（非 git 仓等）记
+    "none"（同键参与混哈，不旁路）。"""
+    out = _run_git(project_dir, "ls-files", "-s")
+    body = out if out is not None else "none"
+    return hashlib.sha256(body.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def _runner_cfg_fingerprint(project_dir):
+    """test_runner 配置段的规范化 JSON 哈希（批253 A4 键成分之二）：
+    runner 命令/cwd/incremental 等变了，通过结果不可复用。"""
+    try:
+        with open(os.path.join(project_dir, ".regress", "config.json"),
+                  encoding="utf-8") as f:
+            seg = (json.load(f).get("test_runner") or {})
+    except Exception:
+        seg = {}
+    canon = json.dumps(seg, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(canon.encode("utf-8")).hexdigest()[:16]
+
+
+def cache_key(project_dir):
+    """批253 A4：缓存键 = 工作树内容键 ∪ 暂存区指纹 ∪ runner 配置 ∪ 守卫版本。
+
+    tree_key（工作树内容规范形）保持单一来源；三项新成分混哈进最终键。
+    任何成分取不到都不旁路（占位串参与混哈），树键失败仍旁路（None）。"""
+    tk = tree_key(_detect_test_dir(project_dir))
+    if not tk:
+        return None
+    h = hashlib.sha256()
+    h.update(f"tree:{tk}".encode())
+    h.update(f"|staged:{_staged_fingerprint(project_dir)}".encode())
+    h.update(f"|runner:{_runner_cfg_fingerprint(project_dir)}".encode())
+    h.update(f"|v:{_guard_version()}".encode())
+    return h.hexdigest()[:16]
 
 
 def enabled(project_dir):
@@ -110,7 +185,7 @@ def lookup(project_dir, regress_dir):
     """
     if not enabled(project_dir):
         return None
-    key = tree_key(_detect_test_dir(project_dir))
+    key = cache_key(project_dir)
     if not key:
         return None
     ttl = _cfg(project_dir).get("ttl_minutes") or _DEFAULT_TTL_MIN
@@ -145,7 +220,7 @@ def record(project_dir, regress_dir, result, scope=None):
     """
     if result.get("status") != "pass":
         return False
-    key = tree_key(_detect_test_dir(project_dir))
+    key = cache_key(project_dir)
     if not key:
         return False
     entry = {

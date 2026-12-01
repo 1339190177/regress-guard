@@ -308,6 +308,208 @@ def _acceptance_state(manifest_path):
     return True, total, open_rows
 
 
+# ─── 批253 A1/A4：静态门禁编排（正式提交与 --precheck 共用） ─────────────
+# 通途 2026-12-01 实测：236 次 commit 里 98 次完整跑全套（15.5h），约 37% 跑完
+# 才被拦——静态可判的不符（缺验收勾、缺 self_review 键、信息缺行尾计数）排在
+# 测试之后是首因。本函数只收集不退出，调用方一次列全；静态有失败不启动测试。
+
+def _partial_stage_drift(project_dir):
+    """A4 新增：既在暂存区又在工作树未暂存改动里的文件（重叠非空 = 测试跑的
+    是工作树、提交的是暂存区，两者不是同一批内容）。
+    review54-2.8.50 #4：工作树面并上未跟踪清单——「暂存删除＋原地重建同名
+    未跟踪文件」git diff --name-only 不报，交集曾漏（提交出去的是删除，
+    测试跑的是重建后的新内容）。查不了（非 git 仓等）返回 []——不拦。"""
+    try:
+        st = subprocess.run(
+            ["git", "-C", project_dir, "diff", "--name-only", "--cached"],
+            capture_output=True, text=True, timeout=10).stdout or ""
+        wt = subprocess.run(
+            ["git", "-C", project_dir, "diff", "--name-only"],
+            capture_output=True, text=True, timeout=10).stdout or ""
+        ot = subprocess.run(
+            ["git", "-C", project_dir, "ls-files", "--others",
+             "--exclude-standard"],
+            capture_output=True, text=True, timeout=10).stdout or ""
+        return sorted(set(st.splitlines())
+                      & (set(wt.splitlines()) | set(ot.splitlines())))
+    except Exception:
+        return []
+
+
+def _static_gate(manifest, manifest_id, tier, mp_scan, project_dir, message,
+                 diff_text="", staged_all=None, skip_count_claim=False):
+    """静态门禁编排（A1/A4）：返回 (violations, acceptance_state)。
+
+    violations 每项 {"reason", "record"（事件附加字段）, "message"}，按检查序：
+    rollback 缺失（v1.41）→ 逃逸面 rollback 默认值失效 → self_review 触发表
+    （v1.41）→ partial_stage_drift（A4）→ acceptance_missing/open（v1.55，
+    批253 前移）→ deepcheck_missing（121，验收通过时才查，原依赖结构不变）→
+    message_no_count_claim（105，批253 静态化前移——「信息有无行尾计数」是
+    纯文本判定，不需要测试结果）。
+    skip_count_claim：--precheck 传真——预检正是去拿实测数以补行尾计数的，
+    标题此时没有计数是常态，不据此拦。
+    acceptance_state = (present, total, open_rows)：pass 分支的通过留痕
+    （acceptance_passed）仍按「验收通过」这个清单事实记录。
+    """
+    staged_all = staged_all if staged_all is not None else []
+    violations = []
+
+    def _add(reason, message, **fields):
+        violations.append({"reason": reason, "record": fields,
+                           "message": message})
+
+    def _v_ok(val):
+        val = str(val or "").strip()
+        return bool(val) and "{{" not in val and val.upper() != "TODO"
+
+    # 清单类检查以有清单为前提（--precheck 在无活跃清单的项目里与正式提交
+    # 的「无清单放行」同口径——只跑 drift 与测试，不报 rollback 缺失）。
+    rollback = ""
+    if manifest is not None:
+        # ── rollback（v1.41：能力断言+引信——写不出即不该提交）──
+        rollback = str((mp_scan or {}).get("rollback") or "").strip()
+        if not _v_ok(rollback):
+            # commit_blocked 事件锚（gate_registry 对账）：reason="finish_missing"
+            _add("finish_missing",
+                 f"清单缺 rollback（v1.41：能力断言+引信——写不出即不该提交）："
+                 f"<id {manifest_id}>\n\n"
+                 "· 一行即可：rollback: git revert 即回滚\n"
+                 "· 触及迁移/删数据/外部状态时默认失效，须写具体回滚路径"
+                 "（数据怎么回/迁移怎么退）",
+                 part="rollback")
+
+    _ESCAPE_PATH = re.compile(r"migrations?/|schema|db/seed|alembic|flyway", re.I)
+    _ESCAPE_SQL = re.compile(r"DROP\s+TABLE|TRUNCATE|ALTER\s+TABLE|DELETE\s+FROM", re.I)
+    if ((any(_ESCAPE_PATH.search(s) for s in staged_all)
+         or _ESCAPE_SQL.search(diff_text))
+            and "git revert" in rollback.lower() and len(rollback) < 40):
+        # commit_blocked 事件锚（gate_registry 对账）：reason="finish_missing"
+        _add("finish_missing",
+             f"rollback 默认值在逃逸面上失效（v1.41）：<id {manifest_id}>\n\n"
+             "本次提交触及迁移/schema/破坏性 SQL——「git revert 即回滚」不够"
+             "（revert 得回代码回不了数据），须写具体回滚路径：\n"
+             "· 迁移怎么退（down 脚本？手工 SQL？备份恢复？）\n"
+             "· 数据怎么回（备份点/可重放源？）",
+             part="rollback_default_on_escape")
+
+    # ── self_review 触发表（v1.41：不适用=键不出现即合法）──
+    sr = (mp_scan or {}).get("self_review") or {}
+    keys_needed = []
+    if manifest is not None and (mp_scan or {}).get("actual_changes"):
+        keys_needed.append("计划外")
+    if (manifest is not None
+            and re.search(r"console\.(?:log|debug)|debugger\b|pdb\.set_trace|breakpoint\(",
+                          diff_text)
+            and any(not s.replace(os.sep, "/").startswith("tests/")
+                    for s in staged_all)):
+        keys_needed.append("调试残留")
+    missing_sr = [k for k in keys_needed if not _v_ok(sr.get(k))] \
+        if manifest is not None else []
+    if missing_sr:
+        # commit_blocked 事件锚（gate_registry 对账）：reason="finish_missing"
+        _add("finish_missing",
+             f"self_review 缺键（触发表已激活，v1.41）：<id {manifest_id}>\n\n"
+             f"需补：{', '.join(missing_sr)}\n"
+             "· 计划外键：清单回写过计划外文件（F3）——逐个有意识看过吗？"
+             "值=具体条目或「无」（查过没有）\n"
+             "· 调试残留键：diff 命中调试模式（print/console.log/debugger/pdb）——"
+             "值=条目或「无」\n"
+             "（不适用=键不出现即合法；本清单触发了，键必须在——防空转）",
+             part="self_review", keys=missing_sr)
+
+    # ── partial_stage_drift（A4，静态、测试之前）──
+    drift = _partial_stage_drift(project_dir)
+    if drift:
+        files_str = "\n  ".join(drift[:8])
+        # commit_blocked 事件锚（gate_registry 对账）：reason="partial_stage_drift"
+        _add("partial_stage_drift",
+             "提交被拦：这些文件已暂存但工作树又有未暂存改动——测试跑的是"
+             "工作树、提交的是暂存区；先 stash 或 add 掉再提交。\n\n"
+             f"  {files_str}",
+             paths=drift[:8])
+
+    # ── 验收入环 + 深查在场性（v1.55/121；批253 从测试后前移）──
+    quick = str((mp_scan or {}).get("mode") or "") == "quick"
+    acc_state = (True, 1, [])
+    if manifest is not None and tier in ("M", "L") and not quick:
+        present, total, open_rows = _acceptance_state(manifest)
+        acc_state = (present, total, open_rows)
+        if not present or total == 0:
+            # commit_blocked 事件锚（gate_registry 对账）：reason="acceptance_missing"
+            _add("acceptance_missing",
+                 f"M/L 清单缺验收标准判据（v1.55 验收入环）：<id {manifest_id}>\n\n"
+                 "验收标准节缺失或没有可认出的判据行——门禁复验脆弱点、"
+                 "跑全量测试，唯独没人查「需求做没做对」。\n\n"
+                 "补法：清单加「## 验收标准」节，每行 EARS-lite：\n"
+                 "  - When 条件，则 可观察结果（验：当场可跑命令）\n"
+                 "验证过一行就在行尾加 ✅；S 档/quick 模式豁免本规则",
+                 tier=tier)
+        elif open_rows:
+            rows = "\n  ".join(f"· {r}" for r in open_rows[:5])
+            # commit_blocked 事件锚（gate_registry 对账）：reason="acceptance_open"
+            _add("acceptance_open",
+                 f"M/L 清单有 {len(open_rows)} 行验收未勾（v1.55 验收入环）："
+                 f"<id {manifest_id}>\n\n{rows}\n\n"
+                 "验收行没验证过就盖章 done = 纸面反馈。补法：逐行跑（验：命令），"
+                 "通过后行内加 ✅/已验/通过（v1.73 起任意位置计勾，如"
+                 "（验：命令）5/5 passed ✅）；\n"
+                 "判据行本身缺（验：命令）= 不完整判据（三件齐才算一条），补全再勾",
+                 n=len(open_rows), tier=tier)
+        else:
+            # 6.5b 深查在场性（121）：验收通过才查（原依赖结构不变）
+            _dp, _dm, _de = _deepcheck_state(manifest)
+            if (not _dp) or _dm or _de:
+                bad = _dm + [f"{q}（答案占位）" for q in _de] \
+                    or ["深查节缺失"]
+                # commit_blocked 事件锚（gate_registry 对账）：reason="deepcheck_missing"
+                _add("deepcheck_missing",
+                     f"M/L 清单缺深查节或答案占位（v1.93.0 深查在场性）："
+                     f"<id {manifest_id}>\n\n  · {'；'.join(bad)}\n\n"
+                     "深查三反问每问一行实答（非 待补/N/A/无/略）：\n"
+                     "  反问一·验证位错位 / 反问二·判据外推 / 反问三·心虚探测"
+                     "——照抄三问原文作答即可过在场性。S 档/quick 豁免。",
+                     bad=bad, tier=tier)
+
+    # ── message_no_count_claim（105；批253 静态化：判定只看信息文本）──
+    # v1.89.0（105）升硬位原语义保留：无任何 N/N=沉默通过车道才拦；
+    # 中间位 N/N（作用域计数，090）只留痕不拦（pass 分支的 note 照旧）。
+    msg = str(message or "").strip()
+    marker = re.search(r"[；;]\s*(\d+)\s*/\s*(\d+)\s*$", msg)
+    has_any_count = re.search(r"\d+\s*/\s*\d+", msg)
+    if (manifest is not None and tier in ("M", "L") and not quick
+            and not marker and not has_any_count
+            and not msg.startswith(("Revert", "revert", "回滚"))
+            and not skip_count_claim):
+        # commit_blocked 事件锚（gate_registry 对账）：reason="message_no_count_claim"
+        _add("message_no_count_claim",
+             "提交被拦：M/L 信息缺行尾套件计数「；N/N」。\n\n"
+             "行尾计数是套件计数宣称，有它才对账（077 反谎报闸）。"
+             "实测数先跑预检拿（打印可直接粘贴的提交命令）：\n"
+             "  python3 <插件>/hooks/scripts/pre_commit_guard.py --precheck "
+             "--title \"<标题>\"\n"
+             "作用域计数写中间位不受此查；S 档豁免；Revert/回滚前缀豁免。")
+
+    return violations, acc_state
+
+
+def _merge_violations(violations):
+    """A1：对模型的合并话术——去重、每项限 200 字、总数限 20 项；最终仍 exit 2。"""
+    seen, parts = set(), []
+    for sv in violations[:20]:
+        key = sv["reason"] + "|" + json.dumps(sv["record"], sort_keys=True,
+                                              ensure_ascii=False, default=str)
+        if key in seen:
+            continue
+        seen.add(key)
+        msg = " ".join(str(sv["message"]).split())  # 单行化后按字截
+        if len(msg) > 200:
+            msg = msg[:199] + "…"
+        parts.append(f"⛔ {sv['reason']}：{msg}")
+    head = (f"commit 被阻断：{len(violations[:20])} 处静态不符（一次列全；"
+            "测试未启动，修完再提交）。")
+    return head + "\n\n" + "\n\n".join(parts)
+
+
 def emit_block(msg, reason_key=""):
     # v2.8.36 批239：休眠放行——这一条规则不拦，返回而不退出，门禁继续往后走
     try:
@@ -1272,7 +1474,10 @@ def main():
                 if (n > best_n
                         or (n == best_n and n > 0 and best
                             and bsize < best_bsize)
-                        or (n == best_n and best and mid < best[1])):
+                        or (n == best_n and best and bsize == best_bsize
+                            and mid < best[1])):
+                    # review54-2.8.50 #5：id 终判只在边界规模相同时生效——
+                    # 否则窄者先遍历时宽者靠字典序反超精准属主
                     best, best_n, best_bsize = (p, mid), n, bsize
             if best:
                 return best
@@ -1545,26 +1750,9 @@ def main():
             print(f"REGRESS-GUARD (warning): 结构性变更（{len(_ad)} 文件）但项目无模块卡片——"
                   "建议 /regress-init 建产品层（全貌是强制产物的起点）", file=sys.stderr)
 
-    # ─── 4.6 收官两规则（v1.41：触发表激活，防空转）─────
-    # 顾问重塑：rollback=能力断言+引信（全档，写不出即不该提交；默认只在无逃逸面
-    # 时合法）；self_review 键触发表激活——不适用=键不出现（合法），「无」只表示
-    # 查过没有——堵"无/不适用混装"的空转根源（REGRESS-2026-030）。
-    def _v_ok(v):
-        v = str(v or "").strip()
-        return bool(v) and "{{" not in v and v.upper() != "TODO"
-
-    _rollback = str(_mp_scan.get("rollback") or "").strip()
-    if not _v_ok(_rollback):
-        record(regress_dir, "commit_blocked", manifest_id,
-               reason="finish_missing", part="rollback")
-        emit_block(
-            f"清单缺 rollback（v1.41：能力断言+引信——写不出即不该提交）：<id {manifest_id}>\n\n"
-            "· 一行即可：rollback: git revert 即回滚\n"
-            "· 触及迁移/删数据/外部状态时默认失效，须写具体回滚路径"
-            "（数据怎么回/迁移怎么退）"
-        )
-
-    # 触发表数据一次取齐：staged 全量 + diff 文本
+    # ─── 4.6 静态门禁编排（批253 A1）的前置数据 ─────
+    # 触发表数据一次取齐：staged 全量 + diff 文本（rollback 逃逸面/self_review/
+    # 4.7 供应链扫描共用）
     try:
         import subprocess as _sp2
         _dr = _sp2.run(["git", "-C", project_dir, "diff", "--staged", "-U0"],
@@ -1573,44 +1761,6 @@ def main():
         _staged_all = filter_files(get_staged_files(project_dir))
     except Exception:
         _diff_text, _staged_all = "", []
-
-    _ESCAPE_PATH = re.compile(r"migrations?/|schema|db/seed|alembic|flyway", re.I)
-    _ESCAPE_SQL = re.compile(r"DROP\s+TABLE|TRUNCATE|ALTER\s+TABLE|DELETE\s+FROM", re.I)
-    if ((any(_ESCAPE_PATH.search(s) for s in _staged_all)
-         or _ESCAPE_SQL.search(_diff_text))
-            and "git revert" in _rollback.lower() and len(_rollback) < 40):
-        record(regress_dir, "commit_blocked", manifest_id,
-               reason="finish_missing", part="rollback_default_on_escape")
-        emit_block(
-            f"rollback 默认值在逃逸面上失效（v1.41）：<id {manifest_id}>\n\n"
-            "本次提交触及迁移/schema/破坏性 SQL——「git revert 即回滚」不够"
-            "（revert 得回代码回不了数据），须写具体回滚路径：\n"
-            "· 迁移怎么退（down 脚本？手工 SQL？备份恢复？）\n"
-            "· 数据怎么回（备份点/可重放源？）"
-        )
-
-    _sr = _mp_scan.get("self_review") or {}
-    _keys_needed = []
-    if _mp_scan.get("actual_changes"):
-        _keys_needed.append("计划外")
-    if (re.search(r"console\.(?:log|debug)|debugger\b|pdb\.set_trace|breakpoint\(",
-                  _diff_text)
-            and any(not s.replace(os.sep, "/").startswith("tests/")
-                    for s in _staged_all)):
-        _keys_needed.append("调试残留")
-    _missing_sr = [k for k in _keys_needed if not _v_ok(_sr.get(k))]
-    if _missing_sr:
-        record(regress_dir, "commit_blocked", manifest_id,
-               reason="finish_missing", part="self_review", keys=_missing_sr)
-        emit_block(
-            f"self_review 缺键（触发表已激活，v1.41）：<id {manifest_id}>\n\n"
-            f"需补：{', '.join(_missing_sr)}\n"
-            "· 计划外键：清单回写过计划外文件（F3）——逐个有意识看过吗？"
-            "值=具体条目或「无」（查过没有）\n"
-            "· 调试残留键：diff 命中调试模式（print/console.log/debugger/pdb）——"
-            "值=条目或「无」\n"
-            "（不适用=键不出现即合法；本清单触发了，键必须在——防空转）"
-        )
 
     # ─── 4.7 供应链（v1.42：门禁只验测试不够，还要验安全）───
     # secrets：gitleaks-lite 扫 staged 新增行（历史密钥是全仓审计工具的职责）
@@ -1675,6 +1825,37 @@ def main():
         elif _locks:
             print(f"REGRESS-GUARD (warning): 锁文件变更（{os.path.basename(_locks[0])}）"
                   "但该生态审计器 v1 未接入（仅 npm）——建议人工审计", file=sys.stderr)
+
+    # ─── 4.8 静态门禁编排（批253 A1：v1.41 收官两规则 + v1.55 验收入环 +
+    # 105 行尾计数前移到测试之前；正式提交与 --precheck 共用同一编排函数，
+    # 检查项按构造一致）─────
+    # 插入位=供应链之后：secrets/deps 违规（safety 类）仍先于形式缺失报出
+    # （原顺序语义不变）。多处不符一次列全：每项各记一条 commit_blocked
+    # （字段不变，事件只增不改），对模型只出一份合并话术，最终仍 exit 2——
+    # 静态有失败不启动测试（通途 98 次完整跑全套 15.5h、约 37% 跑完才被拦
+    # 的根治）。
+    _static_v, _acceptance_state_v = _static_gate(
+        manifest, manifest_id, _tier, _mp_scan, project_dir,
+        _message_from_cmd(raw_input),
+        diff_text=_diff_text, staged_all=_staged_all)
+    if _static_v:
+        # 批253 A1 + review54-2.8.50 #1：逐条 record 后立即消费放行牌——
+        # 休眠规则（note_block 置位 _PASS）只豁免它自己那一条，不得让
+        # emit_block 顶头的 consume_pass 把整批未休眠违规一起放行。
+        blocking = []
+        for _sv in _static_v:
+            record(regress_dir, "commit_blocked", manifest_id,
+                   reason=_sv["reason"], **_sv["record"])
+            try:
+                from gate_dormancy import consume_pass as _static_consume
+                _suppressed = bool(_static_consume())
+            except Exception:
+                _suppressed = False
+            if not _suppressed:
+                blocking.append(_sv)
+        if blocking:
+            emit_block(_merge_violations(blocking),
+                       reason_key=blocking[0]["reason"])
 
     # ─── 5. staged 文件在清单内？──────────────────────
     try:
@@ -1977,6 +2158,18 @@ def main():
     runner = result.get("runner", "unknown")
 
     if status == "pass":
+        # ─── 批253 A2：测试通过即落缓存（任何后置检查之前）─────────
+        # 病例（通途 2026-12-01）：行尾计数不符拦下时刚跑完的全套结果不落
+        # 缓存，重试重跑全套（98 次完整跑 15.5h 的次因）。仍只认未命中缓存
+        # 时的真跑通过；落账失败静默（增强位）。
+        if not result.get("cached"):
+            try:
+                from test_cache import record as _tc_record
+                _tc_record(project_dir, regress_dir, result,
+                           scope="incremental" if result.get("incremental")
+                           else None)
+            except Exception:
+                pass
         # ─── 6.4 held-out 验收门（v1.90.0，106：稳定性条件 1 补法）─────
         # 期望住工作区 .regress（树键排除面），束哈希钉基线——tests/ 可被
         # 本批合法改写（教坏面），held-out 期望只能显式 --refreeze（journal
@@ -2053,64 +2246,15 @@ def main():
                 print(f"REGRESS-GUARD (warning): held-out 束故障 fail-open：{_he}",
                       file=sys.stderr)
 
-        # ─── 6.5 验收入环（v1.55：M/L done 盖章前验收行全勾）─────────
-        # 验收=需求侧 done 定义——没有它 done 就是自我宣布。验命令本批不
-        # 复跑（顾问：全量测试已跑，复跑多重复；自证谎报等字段数据再上执行器）。
-        # S 档/quick 豁免（轻量合法不破）——批153：S 档豁免≠零可见性，
-        # 零判据行 → commit_warned hint（plan 既有「验收一行」约定的可见性
-        # 机器位；不拦，与批148 阶梯默认同形态。quick 已有 locked 脆弱点
-        # +verify 轨道，不叠加）。
+        # ─── 6.5 验收入环（v1.55；批253 A1：判定已前移到静态编排函数——
+        # 这里只留通过留痕与 S 档 hint，不再拦）─────────
+        # 通过留痕（v1.60）：拦截/通过频次比 = FP2（✅ 自证谎报）要不要上
+        # 验命令复跑执行器的决策数据——先有开火数据再谈执行器。
         if _tier in ("M", "L") and str((_mp_scan or {}).get("mode") or "") != "quick":
-            present, total, open_rows = _acceptance_state(manifest)
-            if not present or total == 0:
-                record(regress_dir, "commit_blocked", manifest_id,
-                       reason="acceptance_missing", tier=_tier)
-                emit_block(
-                    f"M/L 清单缺验收标准判据（v1.55 验收入环）：<id {manifest_id}>\n\n"
-                    "验收标准节缺失或没有可认出的判据行——门禁复验脆弱点、"
-                    "跑全量测试，唯独没人查「需求做没做对」。\n\n"
-                    "补法：清单加「## 验收标准」节，每行 EARS-lite：\n"
-                    "  - When 条件，则 可观察结果（验：当场可跑命令）\n"
-                    "验证过一行就在行尾加 ✅；S 档/quick 模式豁免本规则"
-                )
-            elif open_rows:
-                _rows = "\n  ".join(f"· {r}" for r in open_rows[:5])
-                record(regress_dir, "commit_blocked", manifest_id,
-                       reason="acceptance_open", n=len(open_rows), tier=_tier)
-                emit_block(
-                    f"M/L 清单有 {len(open_rows)} 行验收未勾（v1.55 验收入环）：<id {manifest_id}>\n\n"
-                    f"{_rows}\n\n"
-                    "验收行没验证过就盖章 done = 纸面反馈。补法：逐行跑（验：命令），"
-                    "通过后行内加 ✅/已验/通过（v1.73 起任意位置计勾，如"
-                    "（验：命令）5/5 passed ✅；表格式状态列写 pass/done/locked）；\n"
-                    "判据行本身缺（验：命令）= 不完整判据（三件齐才算一条），补全再勾"
-                )
-            else:
-                # 通过也留痕（v1.60）：拦截/通过频次比 = FP2（✅ 自证谎报）
-                # 要不要上验命令复跑执行器的决策数据——先有开火数据再谈执行器
+            _acc_present, _acc_total, _acc_open = _acceptance_state_v
+            if _acc_present and _acc_total and not _acc_open:
                 record(regress_dir, "acceptance_passed", manifest_id,
-                       rows=total, tier=_tier)
-                # ─── 6.5b 深查在场性（121，研判路径 B：把"深入审查"三反问
-                # 合并进第一轮交付——合规对账必然漏判据集合外的缺陷，held-out
-                # 部署位空转 13 版本即活例）。结构在场档（顾问裁）：节+三问+各
-                # 一行非占位答；质量留纪律（hard gate 全量化的打勾风险）。
-                _dp, _dm, _de = _deepcheck_state(manifest)
-                if (not _dp) or _dm or _de:
-                    _bad = _dm + [f"{q}（答案占位）" for q in _de] \
-                        or ["深查节缺失"]
-                    record(regress_dir, "commit_blocked", manifest_id,
-                           reason="deepcheck_missing", bad=_bad, tier=_tier)
-                    emit_block(
-                        f"M/L 清单缺深查节或答案占位（v1.93.0 深查在场性）："
-                        f"<id {manifest_id}>\n\n  · {'；'.join(_bad)}\n\n"
-                        "第一轮验收=合规对账，结构上查不到判据集合外的缺陷——"
-                        "深查三反问是把「深入审查」提前合并进交付：\n"
-                        "  反问一·验证位错位：哪个验证的验证位置≠真实运行位置？\n"
-                        "  反问二·判据外推：判据清单没写但相关方会在意的？\n"
-                        "  反问三·心虚探测：若有人说「还有遗漏」，第一反应会心虚什么？\n"
-                        "每问一行实答（非 待补/N/A/无/略）——照抄三问原文作答即可过在场性，"
-                        "质量自己把握。S 档/quick 豁免。"
-                    , "deepcheck_missing")
+                       rows=_acc_total, tier=_tier)
         elif _tier == "S" and str((_mp_scan or {}).get("mode") or "") != "quick":
             # 批153：S 档验收一行 hint——豁免≠零可见性（plan「验收一行」约定
             # 的机器位）。零判据行只 warn 留痕不拦（与批148 阶梯默认同形态；
@@ -2168,25 +2312,8 @@ def main():
             if _claims:
                 record(regress_dir, "note", manifest_id,
                        note="message_count_claim", claims=_claims[:3])
-            elif (_tier in ("M", "L") and result.get("total")
-                  and not _msg_late.strip().startswith(
-                      ("Revert", "revert", "回滚"))):
-                # v1.89.0（105）升硬位：近 14 提交 100% 自愿携带（>90% 触发器
-                # 已过）；无计数=沉默通过车道——077 反谎报族的另一半（有计数
-                # 才有对账对象）。S 豁免与清单号规则同构；Revert 豁免（自动生成
-                # 信息）。docs-only 不豁免（顾问分歧点：计数证明套件仍绿，对
-                # 文档批同样为真，路径豁免反开绕过车道）。
-                record(regress_dir, "commit_blocked", manifest_id,
-                       reason="message_no_count_claim")
-                emit_block(
-                    "提交被拦：M/L 信息缺行尾套件计数「；N/N」。\n\n"
-                    f"门禁实测 {result.get('passed')}/{result.get('total')}——"
-                    "行尾计数是套件计数宣称，有它才对账（077 反谎报闸：宣称"
-                    "536/536 而树里没有的那次溜了一周；无计数=连对账对象都没"
-                    "有的沉默通过车道）。\n\n补法：信息行尾加「；"
-                    f"{result.get('passed')}/{result.get('total')}」。作用域计数"
-                    "写中间位不受此查；S 档豁免；Revert/回滚前缀豁免。"
-                )
+            # message_no_count_claim（105）已由批253 A1 前移到静态编排——
+            # 「信息有无行尾计数」不需要测试结果，测试后不再重复判。
         _attrib_status = str((parse_frontmatter(manifest) or {}).get("status") or "")
         if _attrib_status == "planning":
             # 未临行的计划不接 done 盖章（088：084 被路过盖章标本的兜底闸）
@@ -2236,17 +2363,8 @@ def main():
                parallel=result.get("parallel"),
                commit_repo=(_vpref or None),
                note=("full_calibration" if _calib else None))
-        # 缓存落账（074）：真跑通过才写（命中路径不重写——条目已在）；增强位，失败静默
-        # 批156：incremental 子集结果落账带 scope（观察数据）——lookup 侧
-        # 过滤不回放（子集计数永不冒充全量）
-        if not result.get("cached"):
-            try:
-                from test_cache import record as _tc_record
-                _tc_record(project_dir, regress_dir, result,
-                           scope="incremental" if result.get("incremental")
-                           else None)
-            except Exception:
-                pass
+        # 缓存落账已前移到 pass 分支开头（批253 A2：后置检查拦下时刚跑完的
+        # 结果也要落缓存——074 落账位在 commit_passed 之后是重跑次因）。
         # v1.71 待决自动回流（run4 R3）：同清单过门禁=该清单的 blocked 告警自然
         # 闭环——唯一自动策略（顾问禁令：不跨策略不批量不推断，只 resolve 同 ref
         # 未决）；resolved 单列不进误报率分母（校准口径 human-only 不变）。
@@ -2307,34 +2425,305 @@ def main():
             emit_warn(msg)
 
     else:
-        # 测试失败 → 阻断
+        # 批253 A3：运行器没有产出结果 ≠ 用例失败——独立原因码与话术。
+        # 病例（通途 2026-12-01）：0 通过 0 失败走失败分支，话术「请修复失败
+        # 用例」误导模型去改测试——真相常是隔离库/构建/磁盘问题。
+        # review54-2.8.50 #7：与 test_failed 结构互斥（休眠放行牌让
+        # emit_block 返回时，同一结果不得再落一条 test_failed）。
+        if (int(result.get("total") or 0) == 0
+                and int(result.get("passed") or 0) == 0
+                and int(result.get("failed") or 0) == 0):
+            _tail_lines = "\n".join(
+                str(result.get("raw_tail") or "").splitlines()[-20:])
+            record(regress_dir, "commit_blocked", manifest_id,
+                   reason="runner_no_result", runner=runner,
+                   exit_code=result.get("exit_code"),
+                   timed_out=bool(result.get("timed_out")))
+            emit_block(
+                f"commit 被阻断。运行器没有产出结果（退出码 "
+                f"{result.get('exit_code')}／"
+                f"{'超时' if result.get('timed_out') else '未超时'}）——"
+                f"不是用例失败；先查隔离库、构建、磁盘，不要改测试。\n\n"
+                f"runner 输出末 20 行：\n{_tail_lines}",
+                reason_key="runner_no_result"
+            )
+        else:
+            # 测试失败 → 阻断
+            failures = result.get("failures", [])[:5]
+            lines = []
+            for f in failures:
+                lines.append(f"  ❌ {f.get('test', '?')}")
+                if f.get("message"):
+                    lines.append(f"     {f['message'][:120]}")
+            lines.append(f"\n  共 {result.get('failed', 0)} 个失败 / {result.get('passed', 0)} 个通过")
+            fail_str = "\n".join(lines) if lines else "  (详情见测试输出)"
+            # 记录每个失败用例
+            for f in failures:
+                record(regress_dir, "test_failed", manifest_id,
+                       runner=runner, test_name=f.get("test", "?"))
+            record(regress_dir, "commit_blocked", manifest_id,
+                   reason="test_failed", runner=runner,
+                   failed=result.get("failed", 0), passed=result.get("passed", 0))
+            emit_block(
+                f"commit 被阻断。测试未通过（runner: {runner}）：\n\n{fail_str}\n\n"
+                "请修复失败用例后重新 commit。测试通过后 hook 会自动放行。",
+                reason_key="test_failed"
+            )
+
+    emit_pass()
+
+
+def _precheck_main(argv):
+    """批253 A4：预检入口——只落缓存，不写任何授权标记。
+
+    调用：python3 pre_commit_guard.py --precheck --title "<提交标题>"
+    [--manifest <清单号或 id>]
+    项目目录取当前工作目录（find_regress_dir 现有判定）。必须是命令行参数：
+    经 launcher.js 运行时 RG_*、REGRESS_* 环境变量会被剥离。
+
+    归因（批253.1）：--manifest 显式指定 > 标题嵌入的清单号唯一命中 >
+    暂存交集计分（_attribute_mine 同款计分）> 文件名倒序兜底（排除盖了
+    别人会话戳且租约未过期的清单，会话号取 env ZCODE/CLAUDE_SESSION_ID，
+    取不到视为共享）。选中即打印「预检归因清单：<id>（<方式>）」。
+
+    流程：静态编排（与正式提交同一函数）→ 有不符即列全并 exit 3（不跑测试）
+    → 缓存查找 → 未命中跑一次全套 → 通过即落缓存（同 A2）→ stdout 打印
+    「实测 passed/total」和可直接粘贴的提交命令骨架（标题行尾自动带
+    「；passed/total」）→ exit 0。测试失败按 A3 口径输出，exit 1。
+
+    不盖 done、不记 commit_passed、不触发通知／休眠／召回；只记一条
+    history note（precheck_run，带 passed/total/cached）。正式提交仍走
+    原钩子并全量重验（静态检查、缓存键、status == pass）。
+    """
+    ensure_utf8_stdio()
+    title = ""
+    manifest_flag = ""
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--title" and i + 1 < len(argv):
+            title = argv[i + 1]
+            i += 2
+            continue
+        if argv[i] == "--manifest" and i + 1 < len(argv):
+            manifest_flag = argv[i + 1]
+            i += 2
+            continue
+        i += 1
+    project_dir, regress_dir = find_regress_dir()
+    if not regress_dir:
+        print("REGRESS-GUARD: 当前目录未接入治理（找不到 .regress/）——"
+              "预检无事可做", file=sys.stderr)
+        sys.exit(0)
+
+    # ── 批253.1（主会话 sess_8a6ba080 反馈）：预检归因四级优先 ─────
+    # 病例：通途作业树上别会话已并入工单的 in-progress 清单（文件名倒序
+    # 靠前）被预检误当归因对象报「缺验收」——与本次提交毫无关系。
+    # ① --manifest 显式指定 > ②标题嵌入的清单号唯一命中活跃清单 >
+    # ③暂存交集计分（_attribution_score，同 _attribute_mine 口径）>
+    # ④文件名倒序兜底（排除盖了别人会话戳且租约未过期的清单；
+    #   会话号取不到视为共享）。
+    manifests_dir = os.path.join(regress_dir, "manifests")
+    cands = sorted(__import__("glob").glob(os.path.join(manifests_dir, "*.md")),
+                   reverse=True) if os.path.isdir(manifests_dir) else []
+
+    def _load(mf_path):
+        try:
+            return parse_frontmatter(mf_path) or {}
+        except Exception:
+            return {}
+
+    def _ref_matches(ref, mid):
+        """标题/旗标里的清单号与清单 id：全等、尾段（（253）缩写形态）或
+        id 以「-ref」结尾（REGRESS- 前缀形态）。"""
+        if not mid:
+            return False
+        return ref == mid or ref == mid.rsplit("-", 1)[-1] \
+            or mid.endswith("-" + ref)
+
+    active_all = []
+    for mf_path in cands:
+        parsed = _load(mf_path)
+        if parsed.get("status") not in (
+                "planning", "in-progress", "verifying", "blocked"):
+            continue
+        active_all.append((mf_path, str(parsed.get("id") or ""), parsed))
+
+    my_sid = _session_id()
+    mine = [(p, m, parsed) for p, m, parsed in active_all
+            if not (my_sid and str(parsed.get("session") or "")
+                    and str(parsed.get("session")) != my_sid
+                    and not _lease_expired(parsed))]
+
+    manifest, manifest_id, how = None, "", ""
+    # ① --manifest 显式指定（清单号或 id；全部清单文件里找，含终态——
+    #    显式指定优先于一切推断，指定不存在时响亮报错）
+    if manifest_flag:
+        for mf_path in cands:
+            parsed = _load(mf_path)
+            mid = str(parsed.get("id") or "")
+            stem = os.path.splitext(os.path.basename(mf_path))[0]
+            if manifest_flag in (mid, stem) or _ref_matches(manifest_flag, mid):
+                manifest, manifest_id, how = mf_path, mid, "--manifest 指定"
+                break
+        if manifest is None:
+            print(f"REGRESS-GUARD: --manifest {manifest_flag} 没有匹配到任何"
+                  "清单（按 frontmatter id 或文件名精确/尾段匹配）",
+                  file=sys.stderr)
+            sys.exit(2)
+    # ② 标题里嵌入的清单号唯一命中活跃清单（命中多张=不唯一，跳过）
+    if manifest is None:
+        refs = set(re.findall(r"REGRESS-[0-9A-Za-z-]+", title or ""))
+        hits = [(p, m) for p, m, _parsed in active_all
+                if any(_ref_matches(r, m) for r in refs)]
+        if len(hits) == 1:
+            manifest, manifest_id, how = hits[0][0], hits[0][1], "标题清单号"
+    # ③ 暂存交集计分（非 planning 的 mine；正式提交 _attribute_mine 同款
+    # 计分与平手规则；暂存集=工作区仓 git diff --cached --name-only）
+    if manifest is None:
+        try:
+            r = subprocess.run(
+                ["git", "-C", project_dir, "diff", "--cached", "--name-only"],
+                capture_output=True, text=True, timeout=10)
+            staged_set = {ln.strip().replace(os.sep, "/")
+                          for ln in (r.stdout or "").splitlines() if ln.strip()}
+        except Exception:
+            staged_set = set()
+        if staged_set:
+            best, best_n, best_b, best_mid = None, 0, 0, ""
+            for p, m, parsed in mine:
+                if str(parsed.get("status") or "") == "planning":
+                    continue
+                declared = {f.replace(os.sep, "/")
+                            for f in get_all_changed_files(p)}
+                n, b = _attribution_score(declared, staged_set)
+                if (n > best_n
+                        or (n == best_n and n > 0 and best and b < best_b)
+                        or (n == best_n and best and b == best_b
+                            and m < best_mid)):
+                    # review54-2.8.50 #5：与 _attribute_mine 同款收紧——
+                    # id 终判只在边界规模相同时生效
+                    best, best_n, best_b, best_mid = p, n, b, m
+            if best:
+                manifest, manifest_id, how = best, best_mid, "暂存交集"
+    # ④ 文件名倒序兜底（非 planning 优先；mine 候选已排除他人独占清单）
+    if manifest is None:
+        planning_fb = None
+        for p, m, parsed in mine:
+            if str(parsed.get("status") or "") != "planning":
+                manifest, manifest_id, how = p, m, "文件名倒序兜底"
+                break
+            planning_fb = planning_fb or (p, m)
+        if manifest is None and planning_fb:
+            manifest, manifest_id, how = planning_fb[0], planning_fb[1], \
+                "planning 兜底"
+
+    try:
+        with open(os.path.join(regress_dir, "config.json"),
+                  encoding="utf-8") as f:
+            config = json.load(f)
+        if not isinstance(config, dict):
+            config = {}
+    except Exception:
+        config = {}
+    mp_scan = parse_frontmatter(manifest) if manifest else {}
+    tier = str((mp_scan or {}).get("tier") or "").strip().upper()
+    if tier not in ("S", "M", "L"):
+        tier = "M"  # 批155 fail-closed 同构：缺失/非法视为 M（最严侧）
+    try:
+        _dr = subprocess.run(
+            ["git", "-C", project_dir, "diff", "--staged", "-U0"],
+            capture_output=True, text=True, timeout=10)
+        diff_text = _dr.stdout if _dr.returncode == 0 else ""
+        staged_all = filter_files(get_staged_files(project_dir))
+    except Exception:
+        diff_text, staged_all = "", []
+
+    def _note(passed, total, cached):
+        try:
+            record(regress_dir, "note", manifest_id, note="precheck_run",
+                   passed=passed, total=total, cached=bool(cached))
+        except Exception:
+            pass  # 预检留痕是增强不是依赖
+
+    if manifest:
+        # 批253.1：归因核对行——预检选了哪张清单、按哪级优先选的，当场可查
+        print(f"REGRESS-GUARD: 预检归因清单："
+              f"{manifest_id or os.path.basename(manifest)}（{how}）",
+              file=sys.stderr)
+
+    violations, _acc = _static_gate(
+        manifest, manifest_id, tier, mp_scan, project_dir, title,
+        diff_text=diff_text, staged_all=staged_all,
+        skip_count_claim=True)  # 预检正是去拿实测数补行尾计数的
+    if violations:
+        _note(None, None, False)
+        print(_merge_violations(violations), file=sys.stderr)
+        sys.exit(3)
+
+    try:
+        from test_cache import lookup as _tc_lookup, record as _tc_record
+        hit = _tc_lookup(project_dir, regress_dir)
+    except Exception:
+        hit = None
+    if hit:
+        result = dict(hit.get("result") or {})
+        result["cached"] = True
+        print(f"REGRESS-GUARD: ♻️ 预检命中测试缓存（同一批文件 "
+              f"{str(hit.get('key'))[:8]}，{hit.get('age_min')} 分钟前通过）",
+              file=sys.stderr)
+    else:
+        try:
+            result = run_tests(project_dir)
+        except Exception as e:
+            _note(0, 0, False)
+            print(f"REGRESS-GUARD: 预检失败：测试运行器异常崩溃：{e}",
+                  file=sys.stderr)
+            sys.exit(1)
+    passed, total = result.get("passed"), result.get("total")
+
+    if result.get("status") == "pass":
+        if not result.get("cached"):
+            try:
+                _tc_record(project_dir, regress_dir, result, scope=None)
+            except Exception:
+                pass
+        _note(passed, total, result.get("cached"))
+        esc = str(title or "").replace("\\", "\\\\").replace('"', '\\"')
+        print(f"实测 passed/total：{passed}/{total}")
+        print(f'提交命令骨架：git commit -m "{esc}；{passed}/{total}"')
+        sys.exit(0)
+
+    # 失败/无结果按 A3 口径输出
+    _note(passed, total, False)
+    if (int(result.get("total") or 0) == 0
+            and int(result.get("passed") or 0) == 0
+            and int(result.get("failed") or 0) == 0):
+        tail_lines = "\n".join(
+            str(result.get("raw_tail") or "").splitlines()[-20:])
+        print(f"REGRESS-GUARD: 运行器没有产出结果（退出码 "
+              f"{result.get('exit_code')}／"
+              f"{'超时' if result.get('timed_out') else '未超时'}）——"
+              "不是用例失败；先查隔离库、构建、磁盘，不要改测试。\n"
+              f"runner 输出末 20 行：\n{tail_lines}", file=sys.stderr)
+    else:
         failures = result.get("failures", [])[:5]
         lines = []
         for f in failures:
             lines.append(f"  ❌ {f.get('test', '?')}")
             if f.get("message"):
                 lines.append(f"     {f['message'][:120]}")
-        lines.append(f"\n  共 {result.get('failed', 0)} 个失败 / {result.get('passed', 0)} 个通过")
         fail_str = "\n".join(lines) if lines else "  (详情见测试输出)"
-        # 记录每个失败用例
-        for f in failures:
-            record(regress_dir, "test_failed", manifest_id,
-                   runner=runner, test_name=f.get("test", "?"))
-        record(regress_dir, "commit_blocked", manifest_id,
-               reason="test_failed", runner=runner,
-               failed=result.get("failed", 0), passed=result.get("passed", 0))
-        emit_block(
-            f"commit 被阻断。测试未通过（runner: {runner}）：\n\n{fail_str}\n\n"
-            "请修复失败用例后重新 commit。测试通过后 hook 会自动放行。",
-            reason_key="test_failed"
-        )
-
-    emit_pass()
+        print(f"REGRESS-GUARD: 预检：测试未通过（实测 {passed}/{total}）：\n"
+              f"{fail_str}\n修复失败用例后再预检。", file=sys.stderr)
+    sys.exit(1)
 
 
 if __name__ == "__main__":
     try:
-        main()
+        if "--precheck" in sys.argv[1:]:
+            _precheck_main(sys.argv[1:])
+        else:
+            main()
     except SystemExit:
         raise
     except Exception:

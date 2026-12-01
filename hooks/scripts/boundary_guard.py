@@ -39,6 +39,7 @@ import os
 import json
 import re
 import fnmatch
+import shlex
 import subprocess
 from datetime import datetime
 
@@ -237,12 +238,16 @@ def active_manifests(project_dir):
 
 
 _HEREDOC_RE = re.compile(
-    r"(<<-?\s*['\"]?)(\w+)(['\"]?\n).*?\n[ \t]*\2(?:\n|$)", re.S)
+    r"(<<-?\s*['\"]?)(\w+)(['\"]?[^\n]*\n).*?\n[ \t]*\2(?:\n|$)", re.S)
 
 
 def _strip_heredoc_bodies(cmd):
     """剔除 heredoc 体（v1.77，066）：体是文件内容不是命令——体内 rm/重定向
-    样文本曾成假目标；保留 << 定界行（其重定向目标仍可判）。"""
+    样文本曾成假目标；保留 << 定界行（其重定向目标仍可判）。
+    批253 A5 配套（通途回放 #50）：定界行允许同行尾随文本——`<<'SQL' 2>&1 | cut`
+    形态旧正则要求定界符后紧跟换行，体没剥掉，载荷里的 `-> section` 被当真
+    重定向（新旧实现同判，属剥离层缺陷非判定层）。定界行内其余文本语义上
+    本就是命令尾（重定向/管道），保留原样。"""
     return _HEREDOC_RE.sub(r"\1\2\3", cmd)
 
 
@@ -286,27 +291,73 @@ def _verb_is_command_word(dq, start):
     return True
 
 
-def _seg_write_targets(seg):
-    """单段命令的高置信写目标（原始字符串）。
+# 批253 A5：重定向词元 = 未加引号的独立词元 >、>>、N>、N>>、&>、&>>、>&、
+# <>（读写）、>|（noclobber 覆盖）——后两者旧正则同样判写目标，词元正则
+# 必须等宽覆盖（review54-2.8.50 #3：漏掉即冻结区写入放行回归）。
+# 目标词是 fd 复制/关闭（2>&1 的 "1"、>&2、>&-）时不产生写目标。
+# 第 1 组捕获 fd 前缀（N>/N>> 的 "N"）——v1.92.2（113）取舍：fd 前缀重定向
+# 到**绝对路径**（stderr 日志）不提取，与旧分支 2 保持一致。
+_REDIRECT_TOKEN_RE = re.compile(
+    r"^(?:(\d*)(?:>{1,2}|>\||<>)|&>{1,2}|>&)$")
+_REDIRECT_FD_TARGET_RE = re.compile(r"^(?:&)?\d+$|^-$")
+# fd 前缀哨兵：bash 里 `2>f`（数字紧贴 >，io_number）与 `3012 > f`（参数
+# 3012 + fd1 重定向，真写）语义不同——shlex 丢空白信息，tokenize 前给紧贴
+# 形态插哨兵，词元流里据此恢复 fd 前缀。回放 #89 标本：
+# `--port 3012 >/tmp/x.log` 曾被向前看误当 fd 前缀豁免 = 漏拦真写。
+# lookbehind 排 &——`2>&1>/f` 的 "&1" 是流复制目标，`1>` 不得标哨
+# （review54-2.8.50 #3①）。
+_FD_SENTINEL = "\ue000"
+_FD_MARK_RE = re.compile(r"(?<![\w.&])(\d+)(>>?)")
 
-    v1.77 误判根治：命令词/sed/of= 在去引号文本上匹配（引号内是数据不是
-    命令）；重定向在原文与去引号文本双轨（原文捕裸目标，另加引号目标模式
-    捕 > 'my file' 形态）。"""
+
+def _redir_targets_shlex(seg):
+    """shlex 词元化提取重定向目标（批253 A5，通途 2026-12-01 误拦根治：
+    一天拦 91 次 Bash、至少 9 条误拦——`->`、含 \\" 转义引号的串、`-e {}`、
+    `printf %s` 被旧正则当重定向）。
+
+    引号内的任何字符不参与判定：`"x > y"`、`"->"` 产出含引号字符的整词元，
+    不会切成独立重定向词元；只有未加引号的重定向词元及其后的目标词才算。
+    posix=True 下引号未闭合等解析失败抛 ValueError——调用方回退旧正则
+    路径（不开口子）。未加引号的 `echo a -> b` 在 bash 本就是重定向，判写
+    目标是正确的。"""
+    lex = shlex.shlex(_FD_MARK_RE.sub(
+        lambda m: m.group(1) + _FD_SENTINEL + m.group(2), seg),
+        posix=True, punctuation_chars=True)
+    lex.whitespace_split = True
+    lex.commenters = ""  # 命令里未引号的 # 不当注释（redir 目标词不被吞）
+    targets = []
+    want_target = False
+    fd_prefixed = False   # 当前重定向词元带 fd 前缀（2> 等）
+    prev_fdmark = False   # 上一词元是「数字+哨兵」（紧贴形态被 shlex 切成
+                          # 两个词元，前缀只能向前看恢复）
+    for tok in lex:
+        if want_target:
+            want_target = False
+            if _REDIRECT_FD_TARGET_RE.match(tok):
+                continue  # 2>&1 / >&2 / >&-：流复制与关闭，无文件目标
+            if fd_prefixed and os.path.isabs(tok):
+                # v1.92.2（113）取舍：绝对路径 stderr 日志不提取（F3 摩擦权衡）
+                continue
+            targets.append(tok)
+            continue
+        m = _REDIRECT_TOKEN_RE.match(tok)
+        if m:
+            fd_prefixed = bool(m.group(1)) or prev_fdmark
+            want_target = True
+        else:
+            fd_prefixed = False
+        prev_fdmark = tok.endswith(_FD_SENTINEL) and tok[:-1].isdigit()
+    return targets
+
+
+def _redir_targets_regex(seg, dq):
+    """旧正则路径（v1.77~v1.92.2 的五模式，原样保留）——shlex 解析失败
+    （引号未闭合等）时的回退位，行为与批253 前完全一致。"""
     targets = set()
-    dq = _dequote(seg)
-    # v1.82（071）：裸重定向改跑去引号文本+断言 (?![<=]) 跳过比较符与
-    # herestring——第四标本（载荷 >=3 被捕 "=3"）根治；引号目标补充模式
-    # 保留在原文（> 'my file' 真写不因去引号而漏）。
     for m in re.finditer(r'(?<![0-9])>{1,2}(?![<=])\s*([^\s;|&]+)', dq):
         targets.add(m.group(1))
-    # v1.92.2（113，野外报告#1 F4）：fd 前缀重定向到**相对路径真文件**
-    # （2>err.log / 2>>log/）——v1.82 防 >= 的 (?<![0-9]) 把这类真写整体豁免了。
-    # 相对路径=项目内（shell cwd 语义）；绝对路径 stderr 日志不提取（野外 F3
-    # 摩擦权衡）；2>&1 无文件目标（(?![&<>]) 天然排除）。
     for m in re.finditer(r'(?<![<>=])\d>{1,2}(?![&<>])\s*([^\s;|&]+)', dq):
         t = m.group(1)
-        # 批191：绝对判定走 os.path.isabs——字面 startswith("/") 在 Windows
-        # 上把 C:\... 误判为相对路径（fail-closed 噪音方向）
         if not os.path.isabs(t):
             targets.add(t)
     for m in re.finditer(r'&>{1,2}\s*([^\s;|&]+)', dq):
@@ -315,6 +366,68 @@ def _seg_write_targets(seg):
         targets.add(m.group(1))
     for m in re.finditer(r">{1,2}\s*\"([^\"]+)\"", seg):
         targets.add(m.group(1))
+    return targets
+
+
+def _split_segments(body):
+    """引号感知的段切分（批253 A5 配套）：只在引号外的 &&、||、; 处切。
+
+    旧 re.split(r"&&|\\|\\||;") 不认引号——python -c 载荷里的分号把单引号串
+    从中间切断，段内引号状态残缺，shlex 解析失败回退旧正则，`-> 唤醒` 这类
+    引号内样本原样误判（回放硬要求四条全栽在这里）。切分语义近似 bash：
+    单引号内无转义、双引号内 \\" 转义、引号外反斜杠转义下一字符。"""
+    segs, buf, i, n = [], [], 0, len(body)
+    quote = None  # 当前未闭合的引号字符；None=引号外
+    while i < n:
+        ch = body[i]
+        if quote:
+            if ch == "\\" and quote == '"' and i + 1 < n:
+                buf.append(body[i:i + 2])
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            buf.append(ch)
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            buf.append(body[i:i + 2])
+            i += 2
+            continue
+        if body.startswith("&&", i) or body.startswith("||", i):
+            segs.append("".join(buf))
+            buf = []
+            i += 2
+            continue
+        if ch == ";":
+            segs.append("".join(buf))
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    segs.append("".join(buf))
+    return segs
+
+
+def _seg_write_targets(seg):
+    """单段命令的高置信写目标（原始字符串）。
+
+    v1.77 误判根治：命令词/sed/of= 在去引号文本上匹配（引号内是数据不是
+    命令）。批253 A5：重定向改 shlex 词元化——引号内任何字符不参与判定，
+    解析失败回退旧正则路径；tee/cp/mv/rm 等目标识别保持现状（去引号文本
+    +命令词位置）。"""
+    targets = set()
+    dq = _dequote(seg)
+    try:
+        targets.update(_redir_targets_shlex(seg))
+    except ValueError:
+        targets.update(_redir_targets_regex(seg, dq))
     for m in re.finditer(
             r'(?:^|[;|&\s`(])(rm|rmdir|mv|cp|tee|truncate|touch|install|shred)\s+([^;|&\n]+)',
             dq):
@@ -391,11 +504,13 @@ def extract_write_targets(cmd, project_dir):
     stderr 类误拦代价高于漏拦；/dev/null 豁免）。cd 链跟踪（病例 2026-09-03
     首例活体误拦）：`cd sub && cat > f` 的相对目标曾被解析到项目根——cd 后续
     段的相对目标按链上目录解析；cd 目标含变量（$）则后续相对目标放弃（fail-open）。
+    批253 A5：段切分引号感知（_split_segments）——引号串里的 &&/||/; 不再切段，
+    段内引号保持完整，shlex 词元化才能按「引号内不参与」判。
     """
     out, seen = [], set()
     cwd = None
     cwd_known = True
-    for seg in re.split(r"&&|\|\||;", _strip_heredoc_bodies(cmd)):
+    for seg in _split_segments(_strip_heredoc_bodies(cmd)):
         seg = seg.strip()
         m = re.match(r"^cd\s+([^\s;&|]+)", seg)
         if m:

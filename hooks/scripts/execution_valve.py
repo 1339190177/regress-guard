@@ -55,6 +55,14 @@ CATASTROPHIC = [
     # 维持无条件拦；递归删三方言（Remove-Item -Recurse / rd|del /s）批195
     # 移出本表改目标判定（见 RM_RECURSIVE）——项目内清理与 rm -rf 对称。
     ("磁盘格式化", re.compile(r"\b(Format-Volume|Clear-Disk|Initialize-Disk|Remove-Partition)\b", re.I)),
+    # 批253（A6，通途 2026-12-01 实证）：pkill -f 按模式全匹配群杀——子代理
+    # 用它打断了别的作业树正在跑的测试（按名匹配越过了 cwd 归属）；killall
+    # 同理按名群杀。杀进程先按 cwd 核归属；合并短选项（pkill -lf）同样命中。
+    ("跨作业杀进程 pkill -f", re.compile(
+        # f 可在合并短选项串的任意位置（-f / -lf / -fi / -f9）——
+        # review54-2.8.50 #6：f 锚在词尾漏掉 -fi/-fx/-fl/-f9
+        r"\bpkill\b(?=[^;|&\n]*?\s(?:-[A-Za-z0-9]*f[A-Za-z0-9]*\b|--full\b))")),
+    ("跨作业杀进程 killall", re.compile(r"\bkillall\b")),
 ]
 
 # rm -rf 单列：合法清理太常见，只拦"物理上不可恢复"的目标——
@@ -734,6 +742,8 @@ def main():
         "REGRESS-GUARD 执行阀（公理四：不听猜测，只看令牌）：\n"
         "以下操作物理不可逆，AI 的任何理由都属概率猜测，不能作为执行依据：\n"
         + "\n".join(f"  💣 {r}" for r in reasons) +
+        ("\n\n（杀进程类：先按 cwd 核归属——确认目标进程属于本作业树再动手，"
+         "禁 pkill -f 群杀）" if any("杀进程" in r for r in reasons) else "") +
         "\n\n拆弹方式（三选一）：\n"
         f"  1. 确认真的要做：在命令前显式加令牌 {TOKEN}，例如：\n"
         f"       {TOKEN} <原命令>\n"

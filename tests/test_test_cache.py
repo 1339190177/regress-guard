@@ -223,3 +223,91 @@ def test_record_concurrent_both_survive(tmp_path):
     lines = [ln for ln in (rg / "test-cache.jsonl").read_text(
         encoding="utf-8").splitlines() if ln.strip()]
     assert len(lines) == 2, "并发落账丢条（§17 读改写临界区失效）"
+
+
+# ─── 批253 A4：cache_key 三项新成分与 TTL 默认值 ──────────────────────────
+
+def test_cache_key_changes_with_staged(tmp_path):
+    """暂存区指纹入键：工作树内容不动、只 add（暂存态变）→ cache_key 变。
+    （tree_key 保持与暂存态解耦；暂存态只在 cache_key 层入键——批253 A4：
+    测试跑工作树、提交的是暂存区，预检落缓存后暂存区再动必须 miss。）"""
+    r = _git_repo(tmp_path)
+    (r / "a.txt").write_text("dirty\n", encoding="utf-8")   # 未暂存态
+    k1 = test_cache.cache_key(str(r))
+    tk1 = test_cache.tree_key(str(r))                        # add 前存（review54 #8）
+    subprocess.run(["git", "add", "-A"], cwd=str(r), check=True)  # 暂存态
+    assert test_cache.tree_key(str(r)) == tk1                # tree_key 不变
+    assert test_cache.cache_key(str(r)) != k1                # cache_key 变
+
+
+def test_cache_key_changes_with_runner_cfg(tmp_path):
+    """test_runner 配置段变 → 键变（runner 命令/cwd 变了通过结果不可复用）。"""
+    r = _git_repo(tmp_path)
+    k1 = test_cache.cache_key(str(r))
+    cfg = r / ".regress" / "config.json"
+    cfg.parent.mkdir(exist_ok=True)
+    cfg.write_text('{"test_runner": {"cmd": "python3 -m pytest -q"}}',
+                   encoding="utf-8")
+    k2 = test_cache.cache_key(str(r))
+    assert k2 != k1
+    # 同段重排键序 → 规范化 JSON 哈希不变（review54 #8：两键对比，非法
+    # JSON 尾逗号与 cache_key==cache_key 恒等式都是假绿）
+    cfg.write_text('{"test_runner": {"cwd": ".", "cmd": "python3 -m pytest -q"}}',
+                   encoding="utf-8")
+    k3 = test_cache.cache_key(str(r))
+    assert k3 != k2, "runner 段加了 cwd 键必须换键"
+    cfg.write_text('{"test_runner": {"cmd": "python3 -m pytest -q", "cwd": "."}}',
+                   encoding="utf-8")
+    assert test_cache.cache_key(str(r)) == k3, "键序不同内容相同=同键"
+
+
+def test_cache_key_changes_with_guard_version(tmp_path, monkeypatch):
+    """守卫版本号入键：门禁升级后旧通过结果不再回放。"""
+    r = _git_repo(tmp_path)
+    monkeypatch.setattr(test_cache, "_guard_version", lambda: "2.8.49")
+    k1 = test_cache.cache_key(str(r))
+    monkeypatch.setattr(test_cache, "_guard_version", lambda: "2.8.50")
+    assert test_cache.cache_key(str(r)) != k1
+
+
+def test_cache_key_none_outside_git(tmp_path):
+    """非 git 仓 → 树键 None → cache_key 旁路（不拦缓存使用方）。"""
+    d = tmp_path / "plain"
+    d.mkdir()
+    assert test_cache.cache_key(str(d)) is None
+
+
+def test_default_ttl_is_120_minutes(tmp_path):
+    """批253 A4：默认 TTL 240→120（预检→正式提交是分钟级窗）。"""
+    r = _git_repo(tmp_path)
+    rg = r / ".regress"
+    rg.mkdir()
+    test_cache.record(str(r), str(rg), dict(_PASS))
+    f = rg / "test-cache.jsonl"
+    lines = [json.loads(ln) for ln in f.read_text(encoding="utf-8").splitlines()
+             if ln.strip()]
+    lines[0]["ts"] = time.time() - 121 * 60  # 121 分钟前：超新默认，未超旧 240
+    f.write_text("\n".join(json.dumps(ln) for ln in lines) + "\n",
+                 encoding="utf-8")
+    assert test_cache.lookup(str(r), str(rg)) is None
+    lines[0]["ts"] = time.time() - 110 * 60  # 110 分钟前：仍新鲜
+    f.write_text("\n".join(json.dumps(ln) for ln in lines) + "\n",
+                 encoding="utf-8")
+    assert test_cache.lookup(str(r), str(rg)) is not None
+
+
+def test_lookup_respects_config_ttl_override(tmp_path):
+    """config test_cache.ttl_minutes 可覆盖默认（条目 TTL 语义不变）。"""
+    r = _git_repo(tmp_path)
+    rg = r / ".regress"
+    rg.mkdir()
+    (rg / "config.json").write_text('{"test_cache": {"ttl_minutes": 5}}',
+                                    encoding="utf-8")
+    test_cache.record(str(r), str(rg), dict(_PASS))
+    f = rg / "test-cache.jsonl"
+    lines = [json.loads(ln) for ln in f.read_text(encoding="utf-8").splitlines()
+             if ln.strip()]
+    lines[0]["ts"] = time.time() - 10 * 60
+    f.write_text("\n".join(json.dumps(ln) for ln in lines) + "\n",
+                 encoding="utf-8")
+    assert test_cache.lookup(str(r), str(rg)) is None

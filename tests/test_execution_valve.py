@@ -699,3 +699,49 @@ def test_grant_refuses_compound_commands(tmp_path, monkeypatch):
     monkeypatch.setenv("REGRESS_JOURNAL", "on")
     ok, msg = ev.grant("git stash drop", cwd=str(outside), tty_ok=True, start_dir=str(outside))
     assert ok is False and "没有接入治理" in msg
+
+
+# ─── 批253 A6：杀进程类（pkill -f / killall） ──────────────────────────
+
+def test_pkill_f_blocks():
+    """pkill -f 按模式全匹配群杀（通途 2026-12-01：子代理用它打断别的作业树
+    的测试）→ 灾难级拦截。"""
+    reasons = evaluate("pkill -f test-isolated.sh")
+    assert reasons and "杀进程" in reasons[0]
+
+
+def test_pkill_variants_block():
+    """--full 与合并短选项（-lf）同样命中；sudo 前缀不豁免。"""
+    assert evaluate("pkill --full myworker")
+    assert evaluate("pkill -lf myworker")
+    assert evaluate("sudo pkill -f test-isolated.sh")
+
+
+def test_killall_blocks():
+    reasons = evaluate("killall nginx")
+    assert reasons and "杀进程" in reasons[0]
+
+
+def test_plain_kill_and_pkill_x_pass():
+    """按 pid 的 kill 与按名精确匹配的 pkill -x 不拦（窄杀不禁）。"""
+    assert evaluate("kill 12345") == []
+    assert evaluate("pkill -x nginx") == []
+
+
+def test_pkill_f_with_token_unlocks():
+    """REGRESS_CONFIRM=YES 在命令词位置 → 放行（沿用现有令牌机制）。"""
+    assert evaluate("REGRESS_CONFIRM=YES pkill -f x") == []
+
+
+def test_pkill_f_quoted_payload_not_triggered():
+    """引号里提到 pkill -f 是数据不是命令（去引号文本判定）。"""
+    assert evaluate('echo "别用 pkill -f 群杀"') == []
+
+
+def test_pkill_merged_f_anywhere_blocks():
+    """review54 #6：f 在合并短选项串任意位置（-fi/-fx/-fl/-f9/-if）均拦；
+    pgrep 与按 pid 的 kill 不涉。"""
+    for opt in ("-fi", "-fx", "-fl", "-f9", "-if", "-lf"):
+        assert evaluate(f"pkill {opt} pat"), opt
+    assert evaluate("pgrep -f pat") == []
+    assert evaluate("kill 12345") == []

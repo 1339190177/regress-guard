@@ -2450,3 +2450,385 @@ def test_bugfix_nudge_sees_tests_in_nested_commit(tmp_path):
     assert code == 0, err
     assert "暂存里没有测试文件" not in err
     assert not _notes(ws, "bugfix_without_test")
+
+
+# ─── 批253：门禁一次跑对（A1 静态一次报全 / A2 通过即落缓存 / A3 运行器无
+# 结果独立原因码 / A4 --precheck 预检）─────────────────────────────
+
+def _counting_runner(project):
+    """pytest runner + 必过用例，且每跑一次给计数文件 +1（判 runner 被调几次）。"""
+    (project / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    (project / "test_smoke.py").write_text(
+        "import os\n"
+        "def test_ok():\n"
+        "    p = 'runner_called.marker'\n"
+        "    n = int(open(p).read()) if os.path.exists(p) else 0\n"
+        "    open(p, 'w').write(str(n + 1))\n"
+        "    assert True\n", encoding="utf-8")
+
+
+def _runner_count(project):
+    f = project / "runner_called.marker"
+    return int(f.read_text(encoding="utf-8")) if f.exists() else 0
+
+
+_M_SELF_REVIEW = _M_FULL.replace(
+    "actual_changes: []",
+    'actual_changes:\n  - id: X1\n    file: "src/rogue.js"')
+_M_SELF_REVIEW += _M_ACC_BODY  # 验收行未勾（无 ✅）
+
+
+def test_a1_static_violations_listed_all_at_once(project):
+    """A1 验收：M 档同时缺 self_review 键、验收未勾、标题缺行尾计数 →
+    一次列出三处，且 runner 未被调用（静态有失败不启动测试）。"""
+    _counting_runner(project)
+    _write_manifest(project, _M_SELF_REVIEW)  # M 档：actual 有值 + 验收未勾
+    import subprocess as sp
+    (project / "src" / "rogue.js").write_text("y = 1\n", encoding="utf-8")
+    sp.run(["git", "add", "src/rogue.js"], cwd=str(project), check=True)
+    code, err, _ = run_guard("git commit -m 改动（R1）", project)  # 无行尾计数
+    assert code == 2
+    assert "self_review 缺键" in err
+    assert "验收未勾" in err
+    assert "行尾套件计数" in err
+    assert "3 处静态不符" in err
+    assert _runner_count(project) == 0, "静态有失败不启动测试"
+    reasons = [e.get("reason") for e in read_history(project)
+               if e.get("event") == "commit_blocked"]
+    assert reasons.count("finish_missing") == 1      # part=self_review
+    assert reasons.count("acceptance_open") == 1
+    assert reasons.count("message_no_count_claim") == 1
+
+
+def test_a2_cache_recorded_even_when_blocked_later(project):
+    """A2 验收：缓存未命中、测试通过、行尾计数不符 → 被拦但缓存已落；
+    第二次提交命中缓存，runner 累计只被调用 1 次。"""
+    _counting_runner(project)
+    _write_manifest(project, _M_FULL + _ACC_OK)
+    c1, e1, _ = run_guard("git commit -m 改动（R1）；5/5", project)
+    assert c1 == 2 and "不符" in e1, "5/5 与实测 1/1 不符：拦"
+    assert _runner_count(project) == 1
+    cache_file = project / ".regress" / "test-cache.jsonl"
+    assert cache_file.exists(), "被拦时刚跑完的通过结果也要落缓存（A2）"
+    c2, e2, _ = run_guard("git commit -m 改动（R1）；5/5", project)
+    assert c2 == 2 and "♻️" in e2, "第二次命中缓存（不重跑全套）"
+    assert _runner_count(project) == 1, "runner 累计只被调用 1 次"
+
+
+def test_a3_runner_no_result_distinct_reason(project):
+    """A3 验收：假 runner 退出码非零且无汇总行 → 记 runner_no_result，
+    话术不含「修复失败用例」；真有失败仍记 test_failed。"""
+    (project / ".regress" / "config.json").write_text(json.dumps({
+        "strict": True,
+        "test_runner": {"cmd": "python3 fake_runner.py"},
+    }, ensure_ascii=False), encoding="utf-8")
+    (project / "fake_runner.py").write_text(
+        "import sys\nprint('boom: cannot connect to isolated db')\nsys.exit(3)\n",
+        encoding="utf-8")
+    code, err, _ = run_guard("git commit -m 改动（R1）；1/1", project)
+    assert code == 2
+    assert "运行器没有产出结果" in err and "不要改测试" in err
+    assert "退出码 3" in err
+    assert "修复失败用例" not in err
+    blocked = [e for e in read_history(project)
+               if e.get("event") == "commit_blocked"]
+    assert blocked[-1].get("reason") == "runner_no_result"
+    assert blocked[-1].get("exit_code") == 3
+    assert blocked[-1].get("timed_out") is False
+
+    # 真有用例失败：仍走 test_failed
+    (project / "fake_runner.py").write_text(
+        "import sys\nprint('# tests 2')\nprint('# pass 1')\nprint('# fail 1')\n"
+        "print('not ok 1 - t_broken')\nsys.exit(1)\n", encoding="utf-8")
+    code2, err2, _ = run_guard("git commit -m 改动（R1）；1/1", project)
+    assert code2 == 2 and "t_broken" in err2
+    blocked2 = [e for e in read_history(project)
+                if e.get("event") == "commit_blocked"]
+    assert blocked2[-1].get("reason") == "test_failed"
+
+
+def _run_precheck(project, title, cwd=None, extra_args=None):
+    env = dict(os.environ)
+    env.pop("CLAUDE_SESSION_ID", None)
+    env.pop("ZCODE_SESSION_ID", None)
+    env["CLAUDE_PROJECT_DIR"] = str(project)
+    proc = subprocess.run(
+        [sys.executable, GUARD, "--precheck", "--title", title]
+        + list(extra_args or []),
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        env=env, cwd=str(cwd or project), timeout=120)
+    return proc.returncode, proc.stderr, proc.stdout
+
+
+def test_a4_precheck_then_commit_hits_cache(project):
+    """A4 验收：预检通过后什么都没改 → 正式提交命中缓存，runner 累计 1 次；
+    预检只落缓存与 note，不盖 done。"""
+    _counting_runner(project)
+    _write_manifest(project, _M_FULL + _ACC_OK)
+    rc, perr, pout = _run_precheck(project, "改动（R1）")
+    assert rc == 0, perr
+    assert "实测 passed/total：1/1" in pout
+    assert 'git commit -m "改动（R1）；1/1"' in pout, "可粘贴的提交命令骨架"
+    assert _runner_count(project) == 1
+    body = (project / ".regress" / "manifests" / "R1.md").read_text(encoding="utf-8")
+    assert "status: done" not in body, "预检不盖 done"
+    assert any(e.get("event") == "note" and e.get("note") == "precheck_run"
+               and e.get("passed") == 1 for e in read_history(project))
+    assert not any(e.get("event") == "commit_passed" for e in read_history(project))
+    # 正式提交：什么都没改 → 命中缓存
+    code, err, _ = run_guard("git commit -m 改动（R1）；1/1", project)
+    assert code == 0, err
+    assert "♻️" in err
+    assert _runner_count(project) == 1, "runner 累计 1 次"
+
+
+def test_a4_precheck_then_stage_change_misses_cache(project):
+    """A4 验收：预检通过后改了暂存区 → 正式提交缓存未命中、runner 再被调用。"""
+    _counting_runner(project)
+    _write_manifest(project, _M_FULL + _ACC_OK)
+    rc, _perr, _pout = _run_precheck(project, "改动（R1）")
+    assert rc == 0 and _runner_count(project) == 1
+    _stage(project, "src/app.js", "x = 2\n")  # 暂存区变了（工作树同内容也算）
+    code, err, _ = run_guard("git commit -m 改动（R1）；1/1", project)
+    assert code == 0, err
+    assert "♻️" not in err, "暂存区指纹变 → 未命中"
+    assert _runner_count(project) == 2
+
+
+def test_a4_precheck_static_violation_exit3(tmp_path):
+    """A4：预检遇静态不符 → 列全 + exit 3 + 不跑测试 + 不写授权标记。"""
+    project = _mk_project(tmp_path / "p3")
+    _counting_runner(project)
+    _write_manifest(project, _M_SELF_REVIEW)
+    import subprocess as sp
+    (project / "src" / "rogue.js").write_text("y = 1\n", encoding="utf-8")
+    sp.run(["git", "add", "-A"], cwd=str(project), check=True)
+    rc, err, _out = _run_precheck(project, "改动（R1）")
+    assert rc == 3, err
+    assert "静态不符" in err
+    assert _runner_count(project) == 0, "静态不符不跑测试"
+    assert not any(e.get("event") == "commit_blocked"
+                   for e in read_history(project)), "预检不记 commit_blocked"
+
+
+def test_a4_partial_stage_drift_blocks(project):
+    """A4 验收：同一文件既有暂存又有未暂存改动 → partial_stage_drift 拦下，
+    runner 未被调用。"""
+    _counting_runner(project)
+    _write_manifest(project, _M_FULL + _ACC_OK)
+    _stage(project, "src/app.js", "x = 2\n")     # staged
+    (project / "src" / "app.js").write_text("x = 3\n", encoding="utf-8")  # 又改
+    code, err, _ = run_guard("git commit -m 改动（R1）；1/1", project)
+    assert code == 2
+    assert "已暂存但工作树又有未暂存改动" in err
+    assert any(e.get("reason") == "partial_stage_drift"
+               for e in read_history(project))
+    assert _runner_count(project) == 0, "静态拦，测试未启动"
+
+
+def test_a4_precheck_without_manifest_only_drift_and_tests(tmp_path):
+    """无活跃清单的项目预检：与正式提交的「无清单放行」同口径——不报
+    rollback/验收/计数等清单类缺失，只查 drift 与跑测试落缓存。"""
+    p = tmp_path / "p0"
+    (p / ".regress").mkdir(parents=True)
+    (p / ".regress" / "config.json").write_text('{"strict": true}', encoding="utf-8")
+    import subprocess as sp
+    sp.run(["git", "init", "-q"], cwd=str(p), check=True)
+    sp.run(["git", "config", "user.email", "t@t.com"], cwd=str(p), check=True)
+    sp.run(["git", "config", "user.name", "t"], cwd=str(p), check=True)
+    (p / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    (p / "test_smoke.py").write_text("def test_ok():\n    assert True\n",
+                                     encoding="utf-8")
+    rc, err, out = _run_precheck(p, "随便一个标题")
+    assert rc == 0, err
+    assert "实测 passed/total：1/1" in out
+    assert "rollback" not in err and "验收" not in err and "计数" not in err
+
+
+# ─── 批253.1（主会话 sess_8a6ba080 反馈）：预检归因四级优先 ──────────────
+# 病例：通途作业树上别会话已并入工单的 in-progress 清单（文件名倒序靠前）
+# 被预检误当归因对象报「缺验收」。归因链：--manifest > 标题清单号 > 暂存
+# 交集计分 > 文件名倒序兜底（排除他人会话戳）。
+
+def _two_owner_project(tmp_path):
+    """作业树：我的清单（文件名 R1，倒序在后）+ 别会话清单（R9，倒序在前）。
+    两张都是 M 档缺验收节——归因到谁，静态不符就报谁的 id。"""
+    p = tmp_path / "pt"
+    (p / ".regress" / "manifests").mkdir(parents=True)
+    (p / ".regress" / "config.json").write_text('{"strict": true}',
+                                                encoding="utf-8")
+    import subprocess as sp
+    sp.run(["git", "init", "-q"], cwd=str(p), check=True)
+    sp.run(["git", "config", "user.email", "t@t.com"], cwd=str(p), check=True)
+    sp.run(["git", "config", "user.name", "t"], cwd=str(p), check=True)
+    (p / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    (p / "test_smoke.py").write_text("def test_ok():\n    assert True\n",
+                                     encoding="utf-8")
+    sp.run(["git", "add", "-A"], cwd=str(p), check=True)
+    sp.run(["git", "commit", "-qm", "init"], cwd=str(p), check=True)
+    mine = ("---\nid: REGRESS-261201-aaaa1111\nstatus: in-progress\n"
+            "session: sess-mine\ntier: M\nrollback: git revert 即回滚\n"
+            'planned_changes:\n  - id: F1\n    file: "src/app.js"\n'
+            "actual_changes: []\n---\n")
+    (p / ".regress" / "manifests" / "R1.md").write_text(mine, encoding="utf-8")
+    other = mine.replace("REGRESS-261201-aaaa1111", "REGRESS-261201-bbbb2222") \
+                .replace("session: sess-mine", "session: sess-other") \
+                .replace('file: "src/app.js"', 'file: "src/other.js"')
+    (p / ".regress" / "manifests" / "R9.md").write_text(other, encoding="utf-8")
+    return p
+
+
+def test_a4_precheck_title_ref_wins_over_filename_order(tmp_path):
+    """主会话验收①②：文件名倒序更靠前的他会话清单不抢归因——标题嵌入的
+    清单号唯一命中我的清单时选我的（报谁的 id 一眼可辨）。"""
+    p = _two_owner_project(tmp_path)
+    rc, err, _out = _run_precheck(p, "x(REGRESS-261201-aaaa1111): y")
+    assert rc == 3, err
+    assert "预检归因清单：REGRESS-261201-aaaa1111" in err
+    assert "REGRESS-261201-bbbb2222" not in err, "他会话清单不得被归因"
+
+
+def test_a4_precheck_manifest_flag_overrides_title(tmp_path):
+    """主会话验收①：--manifest 显式指定优先于标题清单号。"""
+    p = _two_owner_project(tmp_path)
+    rc, err, _out = _run_precheck(
+        p, "x(REGRESS-261201-aaaa1111): y",
+        extra_args=["--manifest", "REGRESS-261201-bbbb2222"])
+    assert rc == 3, err
+    assert "预检归因清单：REGRESS-261201-bbbb2222" in err
+    assert "（--manifest 指定）" in err
+
+
+def test_a4_precheck_manifest_flag_unknown_fails_loud(tmp_path):
+    """--manifest 指到不存在的清单：响亮报错 exit 2，不静默退兜底。"""
+    p = _two_owner_project(tmp_path)
+    rc, err, _out = _run_precheck(
+        p, "x(REGRESS-261201-aaaa1111): y",
+        extra_args=["--manifest", "REGRESS-261201-zzzz9999"])
+    assert rc == 2 and "没有匹配到任何清单" in err
+
+
+def test_a4_precheck_staged_intersection_attributes_mine(tmp_path):
+    """主会话验收③：无标题号、无 --manifest 时按暂存交集归因（兜底前的
+    计分级）——staged 命中我清单声明的文件即归因我的，不看文件名顺序。"""
+    p = _two_owner_project(tmp_path)
+    import subprocess as sp
+    (p / "src").mkdir()
+    (p / "src" / "app.js").write_text("x = 2\n", encoding="utf-8")
+    sp.run(["git", "add", "src/app.js"], cwd=str(p), check=True)
+    rc, err, _out = _run_precheck(p, "随便什么标题，没有清单号")
+    assert rc == 3, err
+    assert "预检归因清单：REGRESS-261201-aaaa1111" in err
+    assert "REGRESS-261201-bbbb2222" not in err
+
+
+def test_a4_precheck_fallback_skips_foreign_session_stamp(tmp_path):
+    """主会话验收④：无任何显式信号、无暂存交集时，兜底排除盖了别人会话戳
+    且租约未过期的清单——本会话 env 会话号注入后只剩我的清单可选。"""
+    p = _two_owner_project(tmp_path)
+    env_extra = {"ZCODE_SESSION_ID": "sess-mine"}
+    env = dict(os.environ)
+    env.pop("CLAUDE_SESSION_ID", None)
+    env.pop("ZCODE_SESSION_ID", None)
+    env["CLAUDE_PROJECT_DIR"] = str(p)
+    env.update(env_extra)
+    proc = subprocess.run(
+        [sys.executable, GUARD, "--precheck", "--title", "无号标题"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        env=env, cwd=str(p), timeout=120)
+    err = proc.stderr
+    assert proc.returncode == 3, err
+    assert "预检归因清单：REGRESS-261201-aaaa1111" in err
+    assert "REGRESS-261201-bbbb2222" not in err
+
+
+def test_a4_partial_stage_drift_catches_deleted_then_recreated(project):
+    """review54 #4：暂存删除＋原地重建同名未跟踪文件——git diff --name-only
+    不报未跟踪，工作树面须并上 ls-files --others 再求交集。"""
+    _counting_runner(project)
+    _write_manifest(project, _M_FULL + _ACC_OK)
+    _stage(project, "src/app.js", "x = 2\n")
+    import subprocess as sp
+    sp.run(["git", "rm", "-q", "-f", "src/app.js"], cwd=str(project),
+           check=True)  # -f：暂存内容与 HEAD 不同时 git rm 默认拒绝
+    (project / "src").mkdir(exist_ok=True)  # git rm 连空目录一起删
+    (project / "src" / "app.js").write_text("x = 3\n", encoding="utf-8")
+    code, err, _ = run_guard("git commit -m 改动（R1）；1/1", project)
+    assert code == 2 and "已暂存但工作树又有未暂存改动" in err
+    assert any(e.get("reason") == "partial_stage_drift"
+               for e in read_history(project))
+
+
+def test_a4_precheck_tie_break_prefers_narrow_boundary(tmp_path):
+    """review54 #5：计分平手（n 相等、b 不同）时窄边界者胜——id 字典序终判
+    只在边界规模相同时生效。窄清单文件名倒序靠前（先遍历）且宽清单 id 字典
+    序更小：修复前宽者靠第三支反超精准属主。"""
+    p = tmp_path / "pt2"
+    (p / ".regress" / "manifests").mkdir(parents=True)
+    (p / ".regress" / "config.json").write_text('{"strict": true}',
+                                                encoding="utf-8")
+    import subprocess as sp
+    sp.run(["git", "init", "-q"], cwd=str(p), check=True)
+    sp.run(["git", "config", "user.email", "t@t.com"], cwd=str(p), check=True)
+    sp.run(["git", "config", "user.name", "t"], cwd=str(p), check=True)
+    (p / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    (p / "test_smoke.py").write_text("def test_ok():\n    assert True\n",
+                                     encoding="utf-8")
+    sp.run(["git", "add", "-A"], cwd=str(p), check=True)
+    sp.run(["git", "commit", "-qm", "init"], cwd=str(p), check=True)
+    narrow = ("---\nid: REGRESS-261201-zzzz9999\nstatus: in-progress\n"
+              "session: sess-mine\ntier: M\nrollback: git revert 即回滚\n"
+              'planned_changes:\n  - id: F1\n    file: "src/common.js"\n'
+              "actual_changes: []\n---\n")
+    (p / ".regress" / "manifests" / "R9.md").write_text(narrow, encoding="utf-8")
+    wide = ("---\nid: REGRESS-261201-aaaa1111\nstatus: in-progress\n"
+            "session: sess-mine\ntier: M\nrollback: git revert 即回滚\n"
+            'planned_changes:\n'
+            '  - id: F1\n    file: "src/common.js"\n'
+            '  - id: F2\n    file: "src/x1.js"\n'
+            '  - id: F3\n    file: "src/x2.js"\n'
+            '  - id: F4\n    file: "src/x3.js"\n'
+            '  - id: F5\n    file: "src/x4.js"\n'
+            "actual_changes: []\n---\n")
+    (p / ".regress" / "manifests" / "R1.md").write_text(wide, encoding="utf-8")
+    (p / "src").mkdir()
+    (p / "src" / "common.js").write_text("c\n", encoding="utf-8")
+    sp.run(["git", "add", "src/common.js"], cwd=str(p), check=True)
+    rc, err, _out = _run_precheck(p, "无号标题")
+    assert rc == 3, err
+    assert "预检归因清单：REGRESS-261201-zzzz9999" in err, err
+    assert "REGRESS-261201-aaaa1111" not in err
+
+
+def test_a1_dormant_rule_does_not_swallow_blocking_ones(project):
+    """review54 #1（高）：休眠规则只豁免自己那一条——同批未休眠的
+    acceptance_open（never_sleep 钉住）不得被休眠 message_no_count_claim
+    的放行牌整批吞掉（修复前 emit_block 顶头 consume_pass 直接 return，
+    门禁走到盖章放行 exit 0）。"""
+    from datetime import datetime, timedelta
+    _counting_runner(project)
+    _write_manifest(project, _M_FULL + _M_ACC_BODY)  # 验收未勾
+    _stage(project, "src/app.js", "x = 2\n")
+    cfg = json.loads((project / ".regress" / "config.json").read_text(
+        encoding="utf-8"))
+    cfg["signals"] = {"decay": True, "gate_dormancy": "on",
+                      "never_sleep": ["acceptance_open"]}
+    (project / ".regress" / "config.json").write_text(
+        json.dumps(cfg), encoding="utf-8")
+    base = datetime.now() - timedelta(days=400)
+    lines = [{"timestamp": (base + timedelta(days=80 * i)).isoformat(
+        timespec="seconds"), "event": "commit_passed", "manifest_id": f"R{i}"}
+        for i in range(5)]
+    (project / ".regress" / "history.jsonl").write_text(
+        "\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+    code, err, _ = run_guard("git commit -m 改动（R1）", project)  # 无行尾计数
+    assert code == 2, err
+    assert "验收未勾" in err, "未休眠项必须仍在合并话术里"
+    # 休眠规则不进合并话术（⛔ 行），只走 note_block 的警示行与 commit_warned
+    assert "⛔ message_no_count_claim" not in err
+    assert "本次本该被拦" in err and "message_no_count_claim" in err
+    pairs = [(e.get("event"), e.get("reason")) for e in read_history(project)]
+    assert any(ev == "commit_blocked" and r == "acceptance_open"
+               for ev, r in pairs)
+    assert not any(ev == "commit_blocked" and r == "message_no_count_claim"
+                   for ev, r in pairs), "休眠规则改记 commit_warned"
