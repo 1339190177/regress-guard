@@ -311,3 +311,25 @@ def test_lookup_respects_config_ttl_override(tmp_path):
     f.write_text("\n".join(json.dumps(ln) for ln in lines) + "\n",
                  encoding="utf-8")
     assert test_cache.lookup(str(r), str(rg)) is None
+
+
+def test_staged_fingerprint_ignores_regress_paths(tmp_path):
+    """批253.3（sess_8a6ba080 反馈）：暂存指纹排除 .regress/ 治理运行时
+    产物——预检后把门禁计数回填进清单并暂存是标准动作，指纹计入它则正式
+    提交必未命中、预检省下的一跑又赔回去；与 tree_key 排除语义对齐。"""
+    r = _git_repo(tmp_path)
+    rg = r / ".regress"
+    rg.mkdir()
+    (rg / "config.json").write_text("{}", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=str(r), check=True)
+    k1 = test_cache.cache_key(str(r))
+    # 预检后回填场景：改 .regress/ 下的清单并暂存 → 键不变
+    (rg / "manifests").mkdir()
+    (rg / "manifests" / "R1.md").write_text(
+        "---\nid: R1\nstatus: done\n---\n；5/5", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=str(r), check=True)
+    assert test_cache.cache_key(str(r)) == k1, "治理层暂存不得换键"
+    # 产品文件暂存 → 照常换键（指纹的有效性不受排除影响）
+    (r / "b.txt").write_text("new\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=str(r), check=True)
+    assert test_cache.cache_key(str(r)) != k1

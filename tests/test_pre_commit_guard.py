@@ -2872,8 +2872,10 @@ def test_find_regress_dir_prefers_cwd_worktree_over_env(tmp_path, monkeypatch):
     """验收(1)：env 指向仓 A、cwd 在 A 的 linked 作业树 B（都有 .regress/）
     → find_regress_dir() 返回 B。"""
     a, b = _mk_worktree_pair(tmp_path)
+    # 批253.3 补强：harness 两个 env 名**都**指主仓根（sess_8a6ba080 实测
+    # 形态）——只 -u 一个不够，两个兜底名都得压不过 cwd 所在作业树
     monkeypatch.setenv("ZCODE_PROJECT_DIR", str(a))
-    monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(a))
     monkeypatch.chdir(b)
     d, rd = pcg.find_regress_dir()
     assert os.path.abspath(d) == os.path.abspath(b), (d, b)

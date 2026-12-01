@@ -72,13 +72,25 @@ def _guard_version():
 
 
 def _staged_fingerprint(project_dir):
-    """暂存区指纹（批253 A4 键成分之一）：git ls-files -s 全输出的哈希。
+    """暂存区指纹（批253 A4 键成分之一）：git ls-files -s 的哈希。
 
     测试跑的是工作树、提交的是暂存区——预检落缓存后暂存区再动（add/stash），
     正式提交的对象已不是预检时验证过的那批文件。取不到（非 git 仓等）记
-    "none"（同键参与混哈，不旁路）。"""
+    "none"（同键参与混哈，不旁路）。
+    批253.3（sess_8a6ba080 反馈）：排除 .regress/ 治理运行时产物——预检后
+    把门禁计数回填进清单并暂存是标准动作，指纹若把它计入，正式提交必未命中、
+    预检省下的一跑又赔回去；与 tree_key 的 .regress/ 排除语义对齐。"""
     out = _run_git(project_dir, "ls-files", "-s")
-    body = out if out is not None else "none"
+    if out is None:
+        body = "none"
+    else:
+        keep = []
+        for ln in out.splitlines():
+            path = ln.split("\t", 1)[-1]
+            if path == ".regress" or path.startswith(".regress/"):
+                continue
+            keep.append(ln)
+        body = "\n".join(keep)
     return hashlib.sha256(body.encode("utf-8", "replace")).hexdigest()[:16]
 
 
