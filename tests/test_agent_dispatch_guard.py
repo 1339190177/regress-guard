@@ -418,3 +418,70 @@ def test_denied_dispatch_is_journaled(tmp_path):
            (p / ".regress" / "journal" / "events.jsonl").read_text(
                encoding="utf-8").splitlines() if ln.strip()]
     assert evs and evs[-1]["kind"] == "agent_dispatch" and evs[-1]["denied"] is True
+
+
+# ─── 批252：review-54 派发自动附探针审法（inject_review_probes 缺省真）──
+
+_BRIEF = ("提交前审查。对象是暂存差异。先别急着读差异：①在隔离的临时目录里（HOME、"
+          "TMPDIR 重定向），用真实数据的副本把完整流程跑一遍；②清单里每条不变量写一条"
+          "探针并实跑，再看它在改动前的代码上会不会红；③对抗场景六类逐项试：错误顺序、"
+          "坏输入（空值、类型错、截断）、文件或状态丢失、并发、重复执行、中断后恢复；"
+          "④然后才读差异，核调用方与测试缺口。回报：结论一行（可提交／修后可提交／打回）；"
+          "发现按高、中、低列出 文件:行号、触发条件、复现命令；最后列出你跑过的探针清单。"
+          "不改任何文件，不碰真实目录。")
+
+
+def test_review_probe_brief_verbatim():
+    """注入段逐字锁：模块常量与这里拼出的原文逐字节一致（勿改写、勿翻译）。"""
+    m = _load()
+    assert m.REVIEW_PROBE_BRIEF == _BRIEF
+    assert "\n" not in m.REVIEW_PROBE_BRIEF, "探针审法是单行整段"
+
+
+def test_review54_injection_appends_probe_brief(tmp_path):
+    """review-54：注入含探针审法整段、单行、在原注入（纪律头+验收小头）之后、
+    原任务说明之前。"""
+    p = _project(tmp_path)
+    _with_body(p / ".regress" / "manifests" / "R9.md", _R9, _ROWS)
+    original = "改一下 src/pay.py 的重试逻辑，只动这一处"
+    head = _injected(_run(p, _payload(original, subagent_type="review-54")),
+                     original)
+    assert _BRIEF in head and head.rstrip("\n").endswith(_BRIEF)
+    (line,) = [ln for ln in head.splitlines() if "提交前审查" in ln]
+    assert line == _BRIEF, "探针审法是单独一行"
+    assert head.index("验收边界（R9）") < head.index(_BRIEF), "在原注入之后"
+    text = _prompt(_run(p, _payload(original, subagent_type="review-54"))[1])
+    assert text.endswith(original), "原任务说明仍逐字在尾部"
+
+
+def test_other_types_and_switch_off_byte_identical(tmp_path):
+    """其它派发类型的注入文本与改前逐字节一致；review-54 关掉开关后与其它
+    类型逐字节一致（=改前同形）；开关显式 true 照常追加。"""
+    original = "改 src/pay.py"
+    p = _project(tmp_path)
+    _with_body(p / ".regress" / "manifests" / "R9.md", _R9, _ROWS)
+    head_gp = _injected(_run(p, _payload(original)), original)
+    head_explore = _injected(_run(p, _payload(original, subagent_type="Explore")),
+                             original)
+    assert head_gp == head_explore, "非 review-54 类型之间一致且都不带审法"
+    assert _BRIEF not in head_gp
+
+    head_r54 = _injected(_run(p, _payload(original, subagent_type="review-54")),
+                         original)
+    # head 都带 build_updated_input 的分隔换行（header+\n+原 prompt）；
+    # 各剥掉最后一个换行即还原注入头本体：gp 本体 + 审法整段
+    assert head_r54[:-1] == head_gp[:-1] + _BRIEF + "\n"
+
+    p_off = _project(tmp_path / "off",
+                     config={"agent_dispatch": {"inject_review_probes": False}})
+    _with_body(p_off / ".regress" / "manifests" / "R9.md", _R9, _ROWS)
+    head_off = _injected(_run(p_off, _payload(original, subagent_type="review-54")),
+                         original)
+    assert head_off == head_gp, "开关为假：review-54 注入与其它类型逐字节一致"
+
+    p_on = _project(tmp_path / "on",
+                    config={"agent_dispatch": {"inject_review_probes": True}})
+    _with_body(p_on / ".regress" / "manifests" / "R9.md", _R9, _ROWS)
+    head_on = _injected(_run(p_on, _payload(original, subagent_type="review-54")),
+                        original)
+    assert head_on == head_r54, "开关显式 true 与缺省同形"

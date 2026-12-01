@@ -62,6 +62,15 @@ F3 直接回写 `actual_changes`（这是开发边界的扩界出口，留痕）
    并把缺口写进模块卡片「已知缺口」栏——缺口要么修、要么挂牌、要么进卡片
    待办，三选一，不许蒸发
 
+## 步骤 2.7：演练与独立评审核对（v2.8.49：pr_review 开关为真的仓）
+
+交门禁标 done 之前：清单 `tier` 为 M/L（没写按缺省 M）、改动含非文档文件、且
+仓内 `pr_review.require_rehearsal`（或 `require_independent_review`）为布尔真
+时，核对清单 frontmatter 的 `rehearsal.evidence`、`independent_review.by` 与
+`independent_review.report` 非空（`{{...}}` 模板占位原样照抄=未填）——缺则停下
+来提示先补做（推 PR 前真实场景演练 / 送审前独立审查的 PR 评论或日志路径），
+不交门禁（PR 机械评审的判据⑦⑧会拦同一缺口，这里是提交前的人工核对位）。
+
 ## 步骤 3：状态推进（机器判据，不由感觉）
 
 - **全部脆弱点 locked/flagged + 测试绿** → 无需手动改 status：直接提交。

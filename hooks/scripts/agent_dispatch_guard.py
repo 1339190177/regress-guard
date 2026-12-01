@@ -15,6 +15,9 @@ hookSpecificOutput.updatedInput 改写的 prompt 子代理真的收到（探针�
   2. 入账：每次派发落 journal 的 agent_dispatch 化石；
   3. 可选硬拒绝：config agent_dispatch.deny_general_in_planning=true 时，
      本会话有待批准或受阻清单则拒绝 general-purpose（全工具）派发。
+  4. review-54 派发自动附探针审法（批252）：subagent_type=review-54 时在
+     注入末尾追加提交前审查段；config agent_dispatch.inject_review_probes
+     缺省真，false 不追加——其余派发类型的注入文本逐字节不变。
 
 定位是**劝导层**：纪律没有机器兜底。所以自身异常、载荷畸形、非派发工具
 一律静默放行（没注入=回到本钩子出现之前的状态），不把它做成全机子代理
@@ -41,6 +44,16 @@ HEADER = "【regress-guard 派发纪律｜子代理必读】"
 MAX_FILES = 12        # 每份清单列出的边界文件上限（余下给总数）
 MAX_LIST_CHARS = 900  # 清单条目区总长上限——挤占子代理上下文、稀释任务
 STATUS_LABEL = {"planning": "待人类批准", "blocked": "受阻"}
+# 批252：review-54（提交前独立审查）派发时自动附的探针审法（逐字，勿改写）。
+# 顺序即纪律：先演练、再探针、再对抗六类，最后才读差异；回报带探针清单。
+REVIEW_PROBE_BRIEF = (
+    "提交前审查。对象是暂存差异。先别急着读差异：①在隔离的临时目录里（HOME、"
+    "TMPDIR 重定向），用真实数据的副本把完整流程跑一遍；②清单里每条不变量写一条"
+    "探针并实跑，再看它在改动前的代码上会不会红；③对抗场景六类逐项试：错误顺序、"
+    "坏输入（空值、类型错、截断）、文件或状态丢失、并发、重复执行、中断后恢复；"
+    "④然后才读差异，核调用方与测试缺口。回报：结论一行（可提交／修后可提交／打回）；"
+    "发现按高、中、低列出 文件:行号、触发条件、复现命令；最后列出你跑过的探针清单。"
+    "不改任何文件，不碰真实目录。")
 
 
 def _config(project_dir):
@@ -323,6 +336,9 @@ def main():
 
     extra = acceptance_header(project_dir, my_ids, str(ti.get("prompt") or ""))
     header = build_discipline(rows, gated, extra)
+    if sub_type == "review-54" and ad.get("inject_review_probes") is not False:
+        # 批252：review-54 自动附探针审法（缺省真；其余类型注入逐字节不变）
+        header = header + REVIEW_PROBE_BRIEF + "\n"
     try:
         from journal import journal_append
         journal_append("agent_dispatch", start_dir=project_dir, **fossil)

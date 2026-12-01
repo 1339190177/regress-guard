@@ -51,8 +51,37 @@ super-agent 的 worker 已经受提交门禁约束（测试绿才能 commit）�
 6. **【人类信号】** `gh pr view <N> --json reviews`：存在
    `CHANGES_REQUESTED` 状态的 review → 不动该 PR，升级。
 
+**按仓可选判据⑦⑧（批252，v2.8.49；缺省关——未开的仓六判据行为逐字节不变）**：
+仓 `.regress/config.json` 的 `pr_review.require_rehearsal` /
+`pr_review.require_independent_review` 只认**布尔真**（`is True`——字符串
+"true"/"false"/数字 1 一律不开闸，返修 W6），且至少一份清单 `tier` 为 M/L
+（没写按缺省 M 算；显式其它值——S/A/P/ML/列表/数字——不触发，口径对齐
+plan_approve 的 `tier in ("M","L")`，返修 W7），且 PR 改动含非文档文件
+（非文档=路径不匹配 `*.md`、`docs/**`、`**/docs/**`、`.regress/**`）时，
+**逐清单**追加执行（返修 W5：每份触发的清单各自满足⑦⑧，不再取「排序
+最后一份」的合并视图——借他单证据空过是假阴性通道）：
+
+7. **【演练·require_rehearsal】** 每份触发清单的 `rehearsal.evidence` 非空
+   （`{{...}}` 模板占位原样照抄=未填=红，返修 W4）；探针取各触发清单
+   `fragile_points` 里 `kind: machine` 条目的并集——`verify` 缺失/null/空白
+   不计入（等于一条探针都没有，返修 W1）、`human_check:` 前缀是感官终验
+   不复跑——在 hermetic 克隆里实跑全部退出 0（总预算 60 秒，单条超时或
+   非零=红并点名）。**探针必须是自己能结束的命令**：后台起的服务自己收尾、
+   输出重定向掉；探针在新会话起步，超时/异常按进程组整树 SIGKILL，不留
+   孤儿（返修 W3）。清单一条这样的探针都没有=红。同 PR 头不重跑（沿用
+   按头终态封口）。
+8. **【独立评审·require_independent_review】** 每份触发清单的
+   `independent_review.by` 与 `independent_review.report` 都非空字符串
+   （`{{...}}` 占位=未填=红，返修 W4）。
+
+升级评论对⑦⑧的失败原因各附一句「怎么补」的教学行（返修 W8）。已知不修
+（批252 记账）：hermetic `test_cmd` 输出含非 UTF-8 字节时与⑦探针同病
+（未加 `errors="replace"`，本批只修探针侧）；同头并发两轮 sweep 各自判定、
+可能各调一次 merge——按头封口在进程内，要真闸须文件锁，等有实害再修。
+
 **决策（不冲突默认合并，2026-11-02 起）**：**阻断项**=①边界、③描述、
-④hermetic 测试、⑤判据对照、⑥人类信号，外加 mergeable≠MERGEABLE——
+④hermetic 测试、⑤判据对照、⑥人类信号（开了⑦⑧的仓加上⑦⑧），外加
+mergeable≠MERGEABLE——
 阻断项全过即**默认合并**（`gh pr merge <N> --merge --subject
 "auto-review: passed …"`，体量超限时 subject 附注明）；任一阻断项失败或
 模糊 → 升级（单条 chat 推送：PR 链接+卡在哪条判据）。体量②为记录性
@@ -74,6 +103,10 @@ super-agent 的 worker 已经受提交门禁约束（测试绿才能 commit）�
    `{"max_diff_lines": 200, "require_pr_sections": ["背景","改动","验证"],
    "agent_login": "..."}`——全缺省时用上文缺省值。**测试命令零配置**：
    test_runner 按仓自动探测（pytest/jest/vitest/npm-test/mvn/gradle/go）。
+   要把「推 PR 前真实演练」「送审前独立审查」做成机械判据的仓再加
+   `"require_rehearsal": true` / `"require_independent_review": true`
+   （判据⑦⑧，模板 `templates/regress-manifest.md` 的 `rehearsal`/
+   `independent_review` 两块是它们的落产物；缺省关，未开仓零影响）。
 3. **worker 侧约定**：目标仓 `AGENTS.md` 按 regress-sandbox 模板写机器通道
    协议（立 in-progress 清单+验收判据 EARS 化+PR 描述三段+行尾套件计数）
    ——评审六步的判据原料全部来自 worker 按协议产的清单与描述。
@@ -154,3 +187,16 @@ PR 事件 ──> 触发源（当前=每 3 分钟 systemd timer 兜底扫描 pr_
 - 2026-11-02 批174：事件化架构（机械层 pr_gate 产品化+3 分钟 timer 兜底
   +⑤判据机械化+仓级分档）；webhook（秒级）列 Phase 2（需 VPS 入站中继，
   现 VPS 仅出网代理）。
+
+- 2026-12-01 批252（v2.8.49）：按仓可选判据⑦⑧——`require_rehearsal`
+  （rehearsal.evidence 在场 + kind:machine 不变量探针在 hermetic 克隆实跑
+  全过，总预算 60s）与 `require_independent_review`（independent_review.by/
+  report 两件齐）；触发=tier M/L ∧ PR 含非文档文件；缺省关，未开仓六判据
+  行为逐字节不变。配套：派发口对 review-54 自动附探针审法
+  （`agent_dispatch.inject_review_probes`，缺省真）。
+  同日独立评审返修（W1–W8）：verify 空/缺不计入探针（空命令 exit 0 假过
+  根治）；探针输出乱码不再让评审器自崩（errors="replace"，test_cmd 同病
+  本批不修）；探针新会话起步+进程组灭树+SIGTERM 清临时目录（探针须能自己
+  结束，服务自己收尾）；模板两块改 {{...}} 占位且判据拒收占位值（照模板
+  建单即空过根治）；⑦⑧逐清单判定（多清单借证空过根治）；开关只认布尔真；
+  tier 显式非法值（A/P/ML/列表/数字）不触发；升级评论附⑦⑧「怎么补」教学行。

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """pr_gate —— PR 机械评审闸门（批174，PR 评审事件化的机械层）。
 
-属主协议：docs/pr-auto-review.md（六判据+阻断项+分档）。本脚本承担其中
-全部机器可判部分（①边界③描述④hermetic⑤判据机械化⑥人类信号，②体量
-记录性）；判据⑤的机械化口径=清单验收行要么自带已验标记（门禁盖过）、
+属主协议：docs/pr-auto-review.md（判据①–⑥+按仓可选⑦⑧+阻断项+分档）。本
+脚本承担其中全部机器可判部分（①边界③描述④hermetic⑤判据机械化⑥人类信号，
+②体量记录性；⑦真实演练⑧独立评审按仓开关，缺省关——未开的仓行为与六判据
+时代逐字节一致）；判据⑤的机械化口径=清单验收行要么自带已验标记（门禁盖过）、
 要么是与 hermetic 测试结果可对账的 N/N 模式——两者皆不满足=含糊，
 升级不猜（"该升不升"是假阴性通道，宁可多问人）。
 
@@ -22,9 +23,11 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 _LIB = os.path.join(REPO_ROOT, "hooks", "scripts", "lib")
@@ -55,6 +58,24 @@ VERIFIED_MARKS = ("✅", "已验", "（过）", "通过")
 RATIO_RE = re.compile(r"(\d+)\s*/\s*(\d+)")
 # 批212：工单号锚（长形式优先防 6 位被 3 位前缀截断——AGENTS 取号纪律正则同序）
 REGRESS_ID_RE = re.compile(r"REGRESS-(?:[0-9]{6}-[0-9a-f]{4,8}|[0-9]{3})")
+# 批252：判据⑦⑧（按仓开关，缺省关）。文档 glob=非文档判定；探针总预算 60 秒
+DOC_GLOBS = ("*.md", "docs/**", "**/docs/**", ".regress/**")
+REHEARSAL_PROBE_BUDGET_S = 60
+NO_PROBE_MSG = "清单里没有 kind: machine 的不变量探针"
+
+
+def _filled(v):
+    """非空字符串且不是未填的 {{...}} 模板占位（批252 评审返修 W4：
+    照模板建单就带着占位值——占位当证据=空过，是假阴性通道）。"""
+    return isinstance(v, str) and "{{" not in v and bool(v.strip())
+
+
+def _triggered_manifests(blocks):
+    """批252 评审返修 W5/W7：参与判定的清单=显式 tier M/L 或缺失（缺省 M，
+    大小写与首尾空白容忍）；显式其它值（S/A/P/ML/列表/数字等）不触发——
+    口径对齐 plan_approve.py 的 tier in ("M","L")。"""
+    return [m for m in blocks.get("manifests") or []
+            if m.get("tier") in ("M", "L", None)]
 
 
 def _gh(args, timeout=60):
@@ -224,9 +245,31 @@ def escalation_hint(fail_reason):
     不知格式反复重推 15 次零合并）。措辞=须补可核证据（顾问护栏：不是"写这些即过"）。
     批214：含糊分支附转写配方——首过率三连降（42→29→13%）9/11 是自然语言判据
     （「当 X 完成时，脚本…」），旧教学只教"怎么验"不教"怎么改写"，worker 无从下笔。
-    非判据类返回空串——评论与旧文等价，教学只进判据信道。"""
-    if "判据" not in (fail_reason or ""):
-        return ""
+    批252 评审返修 W8：⑦⑧的四种失败原因各附一句「怎么补」。其余非判据类
+    返回空串——评论与旧文等价，教学只进失败信道。"""
+    reason = fail_reason or ""
+    if "判据" not in reason:
+        # W8：判据⑦⑧的失败原因点名即教——缺什么、去哪补、怎么算补齐
+        tips = []
+        if "rehearsal.evidence" in reason:
+            tips.append("rehearsal：推 PR 前在隔离临时目录（HOME/TMPDIR 重定向）"
+                        "用真实数据副本把完整流程跑一遍，把 PR 评论或日志路径填进"
+                        "清单 rehearsal.evidence（{{...}} 占位原样照抄=未填）。")
+        if NO_PROBE_MSG in reason:
+            tips.append("探针缺失：给清单 fragile_points 至少写一条 kind: machine、"
+                        "verify 为可实跑命令（非 human_check:）的不变量探针，并先在"
+                        "改动前的代码上验证它会红。")
+        if "探针未过" in reason or "探针超时" in reason:
+            tips.append("探针红灯：看被点名那条的 verify 命令与输出尾行——修到它在"
+                        "改动前红、改动后绿；探针必须是自己能结束的命令（后台起的"
+                        "服务自己收尾、输出重定向掉）。")
+        if "independent_review" in reason:
+            tips.append("独立评审：送审前派独立审查子代理（按项目约定，如 review-54）"
+                        "审暂存差异，把审查者与报告 PR 评论链接填进清单 "
+                        "independent_review.by / report。")
+        if not tips:
+            return ""
+        return "\n\n怎么补：" + "；".join(tips)
     hint = ("\n\n判据行过关须补可核证据（三式任一）：行尾 ✅（已验/通过）｜"
             "行含 N/N 计数且与 hermetic 实跑一致｜行含「全绿/全过」。"
             "禁贴骨架模板原文（占位符未填必拦）——照抄验收节模板行不算判据。")
@@ -285,6 +328,168 @@ def _collect_criteria(mdir, picked):
     return manifest_files, ears
 
 
+def _is_doc_path(path):
+    """批252：文档路径判定（判据⑦⑧触发条件之一）。命中任一文档 glob 即算
+    文档：*.md、docs/**、**/docs/**、.regress/**（fnmatch 的 * 跨 /，与
+    check_boundary 的 glob 口径一致）。"""
+    p = str(path or "").lstrip("/")
+    return any(fnmatch.fnmatch(p, g) for g in DOC_GLOBS)
+
+
+def _has_nondoc_files(paths):
+    """PR 改动里有没有非文档文件（推 PR 前真实演练/独立评审只对代码改动要求）。"""
+    return any(not _is_doc_path(p) for p in paths)
+
+
+def _collect_review_blocks(mdir, picked):
+    """批252 评审返修 W5：逐清单收集判据⑦⑧的原料——每份 picked 清单各自的
+    tier/rehearsal/independent_review/machine 探针（不再取「排序最后一份」的
+    合并视图：本单没做独立审查也能借他单证据过⑧=借证空过）。
+
+    tier 口径（W7）：显式 M/L（大小写与首尾空白容忍）或缺失/空（缺省 M）才
+    参与判定；显式其它值（S/A/P/ML/列表/数字等）原样保留=不参与——对齐
+    plan_approve 的 tier in ("M","L")。探针（W1/W2）：kind:machine 且 verify
+    去空白后非空（缺/null/空串/全空格=没有可跑的命令，不计入=等于一条探针
+    都没有）、非 human_check: 前缀（感官终验机器不复跑）。"""
+    per = []
+    for name in sorted(os.listdir(mdir)):
+        if name not in picked or not name.endswith(".md"):
+            continue
+        data = parse_frontmatter(os.path.join(mdir, name)) or {}
+        raw_tier = data.get("tier")
+        if raw_tier is None or (isinstance(raw_tier, str) and not raw_tier.strip()):
+            tier = None                      # 缺失/空 → 缺省 M（参与判定）
+        elif isinstance(raw_tier, str) and raw_tier.strip().upper() in ("M", "L"):
+            tier = raw_tier.strip().upper()
+        else:
+            tier = raw_tier                  # 显式非法值原样保留（不参与判定）
+        rh = data.get("rehearsal")
+        iv = data.get("independent_review")
+        probes = []
+        for fp in (data.get("fragile_points") or []):
+            if not isinstance(fp, dict) or fp.get("kind") != "machine":
+                continue
+            verify = fp.get("verify")
+            cmd = verify.strip() if isinstance(verify, str) else ""
+            if not cmd or cmd.startswith("human_check:"):
+                continue            # W1：不可跑的条目不算探针；感官不复跑
+            probes.append(dict(fp, verify=cmd))
+        per.append({"name": name, "tier": tier,
+                    "rehearsal": rh if isinstance(rh, dict) else {},
+                    "independent_review": iv if isinstance(iv, dict) else {},
+                    "probes": probes})
+    return {"manifests": per}
+
+
+def _kill_probe_tree(p):
+    """批252 评审返修 W3：超时/异常路径对整个进程组灭树（start_new_session
+    下 pid 即组长，孙进程一并 SIGKILL；Windows 无进程组退化为杀本进程）。"""
+    try:
+        if os.name == "posix":
+            os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+        else:
+            p.kill()
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+# 正在跑的探针（W3：SIGTERM 清理时要连它一并灭——否则评审器死了探针还在跑）
+_CURRENT_PROBE = None
+
+
+def _term_cleanup(tmp):
+    """批252 评审返修 W3：SIGTERM 默认处置不走 finally——灭在跑的探针树、
+    清自建临时目录，再恢复默认处置重新自杀（SIGINT 已走
+    KeyboardInterrupt=finally，不在此列）。"""
+    def handler(signum, frame):
+        if _CURRENT_PROBE is not None:
+            _kill_probe_tree(_CURRENT_PROBE)
+        shutil.rmtree(tmp, ignore_errors=True)
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        os.kill(os.getpid(), signal.SIGTERM)
+    return handler
+
+
+def run_rehearsal_probes(probes, cwd, budget=None):
+    """判据⑦探针实跑：每条 machine 不变量的 verify 在 hermetic 克隆里跑一遍，
+    总预算 REHEARSAL_PROBE_BUDGET_S 秒。超时或非零都判红并点名是哪条。
+    W3：新会话起步（进程组可整树灭）、stdin 接 DEVNULL（探针读 stdin 不再
+    卡住）、输出按 errors="replace" 解码（乱码字节不让评审器自崩，W2）。"""
+    if budget is None:
+        budget = REHEARSAL_PROBE_BUDGET_S
+    used = 0.0
+    for fp in probes:
+        vid = str(fp.get("id") or "?")
+        cmd = str(fp.get("verify") or "")
+        left = budget - used
+        if left <= 0:
+            return False, f"探针超时: {vid}（总预算 {budget}s 用尽）"
+        t0 = time.monotonic()
+        global _CURRENT_PROBE
+        p = subprocess.Popen(cmd, shell=True, cwd=cwd,
+                             stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True, errors="replace",
+                             start_new_session=(os.name == "posix"))
+        _CURRENT_PROBE = p
+        try:
+            out, err = p.communicate(timeout=left)
+        except subprocess.TimeoutExpired:
+            _kill_probe_tree(p)          # W3：孙进程一并灭，不留孤儿
+            p.communicate()
+            _CURRENT_PROBE = None
+            return False, (f"探针超时: {vid}"
+                           f"（>{time.monotonic() - t0:.0f}s，预算余 {left:.0f}s）")
+        except BaseException:
+            _kill_probe_tree(p)          # W3：异常路径同样不留活口
+            try:
+                p.communicate(timeout=5)
+            except Exception:
+                pass
+            _CURRENT_PROBE = None
+            raise
+        _CURRENT_PROBE = None
+        used += time.monotonic() - t0
+        if p.returncode != 0:
+            tail = ((out or "") + (err or "")).strip().splitlines()
+            hint = tail[-1][:60] if tail else ""
+            return False, (f"探针未过: {vid}（exit {p.returncode}）"
+                           + (f" {hint}" if hint else ""))
+    return True, f"探针 {len(probes)}/{len(probes)} exit0（预算内）"
+
+
+def check_rehearsal(blocks, wt):
+    """⑦（require_rehearsal，W5 逐清单）：每份触发清单的 rehearsal.evidence
+    都非空（{{...}} 占位=未填=红，W4）；探针取触发清单的并集，在 hermetic
+    克隆实跑全过。证据缺=红（不跑探针，早停省算力）；一条探针都没有=红。"""
+    trig = _triggered_manifests(blocks)
+    missing = [m["name"] for m in trig
+               if not _filled(m["rehearsal"].get("evidence"))]
+    if missing:
+        return False, "缺 rehearsal.evidence: " + ",".join(missing)
+    probes = [fp for m in trig for fp in m["probes"]]
+    if not probes:
+        return False, NO_PROBE_MSG
+    ok, why = run_rehearsal_probes(probes, wt)
+    return ok, ("rehearsal.evidence 在场｜" + why if ok else why)
+
+
+def check_independent_review(blocks):
+    """⑧（require_independent_review，W5 逐清单）：每份触发清单的
+    independent_review.by 与 .report 都非空字符串（{{...}} 占位=未填=红，
+    W4）——多清单时不再取「排序最后一份」，本单没做独立审查就是红。"""
+    trig = _triggered_manifests(blocks)
+    missing = []
+    for m in trig:
+        lack = [k for k in ("by", "report")
+                if not _filled(m["independent_review"].get(k))]
+        if lack:
+            missing.append(f"{m['name']}: independent_review.{','.join(lack)}")
+    if missing:
+        return False, "缺 " + "; ".join(missing)
+    return True, f"by/report 齐全（{len(trig)} 清单）"
+
+
 def check_criteria(ears_rows, passed, total, tests_ok=True):
     """⑤机械化：验收行逐条找机器可对账的证据；含糊/矛盾 → 升级。
 
@@ -319,6 +524,17 @@ def review_pr(repo, number, cfg, json_out=False):
     meta = json.loads(_gh(["pr", "view", str(number), "-R", repo, "--json",
                            "title,body,files,additions,deletions,reviews,mergeable,author,headRefOid"]))
     tmp = tempfile.mkdtemp(prefix="prgate-")
+    prev_term = None
+    if os.name == "posix":
+        # 批252 评审返修 W3：SIGTERM 默认处置直接杀进程不走 finally，临时目录
+        # 会漏——注册一次性处理器（清目录→恢复默认→自杀）；SIGINT 走
+        # KeyboardInterrupt 本来就经过 finally，不动。非主线程注册会 ValueError，
+        # 降级为不注册（行为同改前）。
+        try:
+            prev_term = signal.getsignal(signal.SIGTERM)
+            signal.signal(signal.SIGTERM, _term_cleanup(tmp))
+        except (ValueError, OSError):
+            prev_term = None
     try:
         # hermetic 检出（协议第 4 步命令序列；--reference 本地种子=75MB 级仓秒级克隆）
         wt = os.path.join(tmp, "repo")
@@ -341,9 +557,16 @@ def review_pr(repo, number, cfg, json_out=False):
         # 清单（PR 内随单提交的 .regress/manifests/*.md）与判据配置
         pr_review_cfg = cfg.get("pr_review", {})
         sections = pr_review_cfg.get("require_pr_sections", DEFAULT_SECTIONS)
+        # 批252：判据⑦⑧开关——从读 pr_review.mode 的同一处读，缺省都按假；
+        # 评审返修 W6：只认布尔真（is True）——字符串 "true"/"false"/数字 1
+        # 一律不开闸（YAML 里 true/false 本来就是布尔，宽松真值只会让
+        # 手滑写出的 "false" 悄悄开闸）。
+        require_rehearsal = pr_review_cfg.get("require_rehearsal") is True
+        require_independent_review = (
+            pr_review_cfg.get("require_independent_review") is True)
         forbidden = (cfg.get("boundary") or {}).get("forbidden", [])
         mdir = os.path.join(wt, ".regress", "manifests")
-        manifest_files, ears = [], []
+        manifest_files, ears, review_blocks = [], [], {}
         if os.path.isdir(mdir):
             # 批212：范围锁 PR 本体——本 PR diff 涉及 manifest ∪ 标题/分支/
             # 正文所含工单号匹配的 manifest；全仓扫描结果按文件名含本单号
@@ -351,6 +574,7 @@ def review_pr(repo, number, cfg, json_out=False):
             names = [n for n in os.listdir(mdir) if n.endswith(".md")]
             picked = _pr_manifest_scope(meta, names, head_ref=meta.get("headRefOid", ""))
             manifest_files, ears = _collect_criteria(mdir, picked)
+            review_blocks = _collect_review_blocks(mdir, picked)
         ears_rows = [r for r, _ in ears]
         # hermetic 测试（④：test-only PR 走 test_cmd_fast 快道；否则 test_cmd；
         # 均未声明走 test_runner CLI=与提交门禁同一事实源）
@@ -423,6 +647,22 @@ def review_pr(repo, number, cfg, json_out=False):
         ok6, why6, is_conflict = _judge_human_signal(bad_reviews, meta.get("mergeable"))
         rows.append((ok6, f"⑥人类信号 reviews={bad_reviews or '无'} mergeable={meta.get('mergeable')}"))
         fail = fail or ("" if ok6 else why6)
+        # 批252：判据⑦⑧——触发=开关真 ∧ 至少一份清单参与判定（显式 M/L 或
+        # 缺失按缺省 M，W7）∧ PR 改动含非文档文件；不触发不出行（S 单与纯
+        # 文档 PR 与改前同形）。同头不重跑沿用既有按头终态封口（_review_state：
+        # 同 head 的 merged/escalate/recommend 不再进 review_pr，探针与
+        # hermetic 同一节律）。
+        if (require_rehearsal or require_independent_review) \
+                and _triggered_manifests(review_blocks) \
+                and _has_nondoc_files([f["path"] for f in meta["files"]]):
+            if require_rehearsal:
+                ok7, why7 = check_rehearsal(review_blocks, wt)
+                rows.append((ok7, f"⑦演练 {why7}"))
+                fail = fail or ("" if ok7 else why7)
+            if require_independent_review:
+                ok8, why8 = check_independent_review(review_blocks)
+                rows.append((ok8, f"⑧独立评审 {why8}"))
+                fail = fail or ("" if ok8 else why8)
         verdict = {
             "repo": repo, "pr": number, "author": meta["author"]["login"],
             "size": size, "passed": passed, "total": total,
@@ -439,6 +679,11 @@ def review_pr(repo, number, cfg, json_out=False):
             print(f"判定: {'机械全过' if not fail else '升级——' + fail}")
         return verdict
     finally:
+        if prev_term is not None:
+            try:
+                signal.signal(signal.SIGTERM, prev_term)
+            except (ValueError, OSError):
+                pass
         if tmp.startswith(os.path.join(tempfile.gettempdir(), "prgate-")):
             shutil.rmtree(tmp, ignore_errors=True)  # 只清自建前缀目录
 

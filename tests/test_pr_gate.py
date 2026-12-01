@@ -595,3 +595,569 @@ def test_save_review_persists_fail_reason(tmp_path):
     assert st["o/r#94"]["fail_reason"] == "hermetic exit0"
     pr_gate._save_review(st, str(p), "o/r", 95, "h2", "merged")
     assert "fail_reason" not in st["o/r#95"]
+
+
+# ─── 批252：判据⑦⑧——按仓开关（缺省关；未开仓行为与改前逐字节一致）───
+# ⑦=require_rehearsal：推 PR 前真实场景演练（evidence 在场 + machine 探针
+#   在 hermetic 克隆实跑全过，总预算 60s）；⑧=require_independent_review：
+#   送审前独立审查落产物两件齐。触发=开关真 ∧ tier M/L（没写按缺省 M）
+#   ∧ PR 改动含非文档文件；不触发不出行。
+import json as _json  # noqa: E402
+import subprocess  # noqa: E402
+
+_MID = "REGRESS-261201-aaaa1111"
+_TEST_CMD = "echo '{\"passed\": 3, \"total\": 3}'"
+# 改前（六判据时代）同 fixture 的逐字节金样——开关为假/不触发时的回归基线
+_GOLDEN_SIX = [
+    ["✓", "①边界 "],
+    ["✓", "②体量 12（记录性）"],
+    ["✓", "③描述 "],
+    ["✓", '④hermetic 3/3 | {"passed": 3, "total": 3}'],
+    ["✓", "⑤判据机械化 "],
+    ["✓", "⑥人类信号 reviews=无 mergeable=MERGEABLE"],
+]
+
+
+def _manifest_md(tier="M", planned="calc.py", blocks=""):
+    return ("---\nid: %s\nstatus: in-progress\ntier: %s\n"
+            "planned_changes:\n  - {id: F1, file: %s}\n%s---\n\n"
+            "## 验收标准（EARS）\n\n"
+            "- When 计算器求和，则 返回和（验：pytest tests）3/3 全绿\n"
+            % (_MID, tier, planned, blocks))
+
+
+_PROBES_OK = """
+fragile_points:
+  - {id: V7, kind: machine, verify: "test -f calc.py", status: locked}
+  - {id: V8, kind: machine, verify: "true", status: locked}
+"""
+_PROBES_FAIL = """
+fragile_points:
+  - {id: V7, kind: machine, verify: "true", status: locked}
+  - {id: V8, kind: machine, verify: "exit 3", status: locked}
+"""
+_REHEARSAL = """
+rehearsal:
+  real_data: "种子库快照"
+  evidence: "PR 评论链接或日志路径"
+  probes_passed: "0/2"
+"""
+_INDEP = """
+independent_review:
+  by: review-54
+  report: "PR 评论链接"
+  findings: {高: 0, 中: 0, 低: 0}
+"""
+
+_REAL_RUN = subprocess.run
+
+
+def _review_env(monkeypatch, files, manifest_md, clone_cfg):
+    """review_pr 集成环境：mock gh 与 git（clone 在 wt 落 manifest+config+calc.py）；
+    test_cmd 与探针真跑（shell echo / test -f，cwd=hermetic 克隆）。
+    POSIX 绑定（shell 引号语义），与 test_test_cmd_tail_note 同款 skipif。"""
+    import os as _os
+
+    def fake_run(args, **kw):
+        if args[:2] == ["git", "clone"]:
+            wt = args[-1]          # clone 的目标目录（mkdtemp 绝对路径）
+            _os.makedirs(_os.path.join(wt, ".regress", "manifests"), exist_ok=True)
+            with open(_os.path.join(wt, ".regress", "manifests", _MID + ".md"),
+                      "w", encoding="utf-8") as f:
+                f.write(manifest_md)
+            with open(_os.path.join(wt, ".regress", "config.json"), "w",
+                      encoding="utf-8") as f:
+                f.write(_json.dumps(clone_cfg))
+            with open(_os.path.join(wt, "calc.py"), "w", encoding="utf-8") as f:
+                f.write("x = 1\n")
+            return subprocess.CompletedProcess(args, 0, "", "")
+        if args and args[0] == "git":
+            return subprocess.CompletedProcess(args, 0, "", "")  # fetch/checkout 假装成功
+        return _REAL_RUN(args, **kw)
+
+    meta = {"title": f"[{_MID}][feat] 演练单",
+            "body": "## 背景\nx\n## 改动\ny\n## 验证\nz",
+            "files": files, "additions": 10, "deletions": 2,
+            "reviews": [], "mergeable": "MERGEABLE",
+            "author": {"login": "worker-a"}, "headRefOid": "h1"}
+    monkeypatch.setattr(pr_gate, "_gh",
+                        lambda args, timeout=60: _json.dumps(meta))
+    monkeypatch.setattr(pr_gate.subprocess, "run", fake_run)
+    return meta
+
+
+def _pr_files(manifest=True, extra="calc.py"):
+    files = [{"path": f".regress/manifests/{_MID}.md"}] if manifest else []
+    if extra:
+        files.append({"path": extra})
+    return files
+
+
+@pytest.mark.skipif(sys.platform == "win32",
+                    reason="echo JSON+shell 引号语义 POSIX 绑定（pr_gate 为 Linux CI 侧件）")
+def test_switch_off_matches_pre_252_golden(monkeypatch):
+    """开关为假：六项判据结果、mechanical_pass、fail_reason 与改前逐字节一致
+    （金样取自批252 改前同 fixture 实跑）。"""
+    _review_env(monkeypatch, _pr_files(),
+                _manifest_md(), {"pr_review": {"test_cmd": _TEST_CMD}})
+    v = pr_gate.review_pr("o/r", 1, {})
+    assert v["rows"] == _GOLDEN_SIX
+    assert v["mechanical_pass"] is True and v["fail_reason"] == ""
+
+
+@pytest.mark.skipif(sys.platform == "win32",
+                    reason="echo JSON+shell 引号语义 POSIX 绑定（pr_gate 为 Linux CI 侧件）")
+def test_switch_on_s_tier_and_pure_doc_not_triggered(monkeypatch):
+    """开关为真但不触发（S 单 / 纯文档 PR）：不出 ⑦⑧ 行，输出与改前同形。"""
+    on = {"pr_review": {"test_cmd": _TEST_CMD,
+                        "require_rehearsal": True,
+                        "require_independent_review": True}}
+    # S 单（tier: S 显式写了才降档）
+    _review_env(monkeypatch, _pr_files(),
+                _manifest_md(tier="S", blocks=_PROBES_OK + _REHEARSAL + _INDEP), on)
+    v = pr_gate.review_pr("o/r", 1, {})
+    assert v["rows"] == _GOLDEN_SIX and v["mechanical_pass"] is True
+
+    # 纯文档 PR（改动全是 .regress/** 与 *.md）——触发条件要求非文档文件
+    _review_env(monkeypatch, _pr_files(extra="docs/guide.md"),
+                _manifest_md(planned="docs/guide.md",
+                             blocks=_PROBES_OK + _REHEARSAL + _INDEP), on)
+    v = pr_gate.review_pr("o/r", 1, {})
+    assert v["rows"] == _GOLDEN_SIX and v["mechanical_pass"] is True
+
+
+@pytest.mark.skipif(sys.platform == "win32",
+                    reason="echo JSON+shell 引号语义 POSIX 绑定（pr_gate 为 Linux CI 侧件）")
+def test_switch_non_bool_does_not_open_gate(monkeypatch):
+    """W6：开关只认布尔真——字符串 "true"/"false"/"1" 与数字 1 全都同缺省形
+    （修前 bool() 真值判让手滑的 "false" 悄悄开闸）。"""
+    for bad in ("true", "false", "1", 1):
+        on = {"pr_review": {"test_cmd": _TEST_CMD,
+                            "require_rehearsal": bad,
+                            "require_independent_review": bad}}
+        _review_env(monkeypatch, _pr_files(),
+                    _manifest_md(blocks=_PROBES_OK + _REHEARSAL + _INDEP), on)
+        v = pr_gate.review_pr("o/r", 1, {})
+        assert v["rows"] == _GOLDEN_SIX, f"开关值 {bad!r} 不应开闸"
+
+
+@pytest.mark.skipif(sys.platform == "win32",
+                    reason="echo JSON+shell 引号语义 POSIX 绑定（pr_gate 为 Linux CI 侧件）")
+def test_explicit_invalid_tier_not_triggered(monkeypatch):
+    """W7：显式非法 tier（A/P/ML 等）不触发⑦⑧——与 plan_approve 的
+    tier in ("M","L") 口径一致（修前「非 S 即 M」让 tier: A 也触发）。"""
+    on = {"pr_review": {"test_cmd": _TEST_CMD,
+                        "require_rehearsal": True,
+                        "require_independent_review": True}}
+    _review_env(monkeypatch, _pr_files(),
+                _manifest_md(tier="A", blocks=_PROBES_FAIL + _REHEARSAL + _INDEP), on)
+    v = pr_gate.review_pr("o/r", 1, {})
+    assert v["rows"] == _GOLDEN_SIX and v["mechanical_pass"] is True
+
+
+@pytest.mark.skipif(sys.platform == "win32",
+                    reason="echo JSON+shell 引号语义 POSIX 绑定（pr_gate 为 Linux CI 侧件）")
+def test_missing_verify_counts_as_no_probe(monkeypatch):
+    """W1：kind:machine 缺 verify=没有可跑命令——不再执行空命令骗 exit 0，
+    判「没有机器探针」红并点名（修前 sh -c "" 过关、mechanical_pass=True）。"""
+    on = {"pr_review": {"test_cmd": _TEST_CMD,
+                        "require_rehearsal": True,
+                        "require_independent_review": True}}
+    no_verify = "\nfragile_points:\n  - {id: FP1, kind: machine, description: x}\n"
+    _review_env(monkeypatch, _pr_files(),
+                _manifest_md(blocks=no_verify + _REHEARSAL + _INDEP), on)
+    v = pr_gate.review_pr("o/r", 1, {})
+    assert v["rows"][6] == ["✗", f"⑦演练 {pr_gate.NO_PROBE_MSG}"]
+    assert v["rows"][7] == ["✓", "⑧独立评审 by/report 齐全（1 清单）"]
+    assert v["mechanical_pass"] is False and v["fail_reason"] == pr_gate.NO_PROBE_MSG
+
+
+@pytest.mark.skipif(sys.platform == "win32",
+                    reason="head/urandom shell 语义 POSIX 绑定（pr_gate 为 Linux CI 侧件）")
+def test_probe_binary_output_does_not_crash_review(monkeypatch):
+    """W2：探针输出非 UTF-8 字节不再抛 UnicodeDecodeError 让评审自崩——
+    errors=replace 解码、按退出码判定（修前整次评审自崩归因评审器）。"""
+    on = {"pr_review": {"test_cmd": _TEST_CMD,
+                        "require_rehearsal": True,
+                        "require_independent_review": True}}
+    binary = "\nfragile_points:\n  - {id: FP1, kind: machine, verify: \"head -c 300000 /dev/urandom\"}\n"
+    _review_env(monkeypatch, _pr_files(),
+                _manifest_md(blocks=binary + _REHEARSAL + _INDEP), on)
+    v = pr_gate.review_pr("o/r", 1, {})
+    mark, msg = v["rows"][6]
+    assert mark == "✓" and "探针 1/1 exit0" in msg
+    assert v["mechanical_pass"] is True
+    assert "exception" not in _json.dumps(v, default=str)
+
+
+@pytest.mark.skipif(sys.platform == "win32",
+                    reason="echo JSON+shell 引号语义 POSIX 绑定（pr_gate 为 Linux CI 侧件）")
+def test_rehearsal_missing_evidence_named(monkeypatch):
+    """开关为真且触发、缺 rehearsal.evidence：⑦红并点名；⑧未开则不出行。"""
+    on = {"pr_review": {"test_cmd": _TEST_CMD, "require_rehearsal": True}}
+    _review_env(monkeypatch, _pr_files(),
+                _manifest_md(blocks=_PROBES_OK), on)
+    v = pr_gate.review_pr("o/r", 1, {})
+    assert len(v["rows"]) == 7
+    mark, msg = v["rows"][-1]
+    assert mark == "✗" and msg.startswith("⑦演练 缺 rehearsal.evidence")
+    assert v["mechanical_pass"] is False and "rehearsal.evidence" in v["fail_reason"]
+
+
+@pytest.mark.skipif(sys.platform == "win32",
+                    reason="echo JSON+shell 引号语义 POSIX 绑定（pr_gate 为 Linux CI 侧件）")
+def test_probe_nonzero_fails_and_names_probe(monkeypatch):
+    """探针非零：⑦红并点名是哪条（id），⑧逐清单在场；升级评论按 fail_reason
+    点名并附「怎么补」教学行（W8）。"""
+    on = {"pr_review": {"test_cmd": _TEST_CMD,
+                        "require_rehearsal": True,
+                        "require_independent_review": True}}
+    _review_env(monkeypatch, _pr_files(),
+                _manifest_md(blocks=_PROBES_FAIL + _REHEARSAL + _INDEP), on)
+    v = pr_gate.review_pr("o/r", 1, {})
+    mark, msg = v["rows"][6]
+    assert mark == "✗" and "探针未过: V8" in msg and "exit 3" in msg
+    mark8, msg8 = v["rows"][7]
+    assert mark8 == "✓" and msg8.startswith("⑧独立评审 by/report 齐全")
+    assert v["mechanical_pass"] is False and "探针未过: V8" in v["fail_reason"]
+
+
+@pytest.mark.skipif(sys.platform == "win32",
+                    reason="echo JSON+shell 引号语义 POSIX 绑定（pr_gate 为 Linux CI 侧件）")
+def test_rehearsal_and_review_all_present_pass_in_clone_cwd(monkeypatch):
+    """两开关全开、证据齐、探针全过：八行全绿、机械全过；探针以 hermetic
+    克隆为 cwd（V7 验 calc.py 只在克隆里存在）。"""
+    on = {"pr_review": {"test_cmd": _TEST_CMD,
+                        "require_rehearsal": True,
+                        "require_independent_review": True}}
+    _review_env(monkeypatch, _pr_files(),
+                _manifest_md(blocks=_PROBES_OK + _REHEARSAL + _INDEP), on)
+    v = pr_gate.review_pr("o/r", 1, {})
+    assert len(v["rows"]) == 8
+    assert all(mark == "✓" for mark, _ in v["rows"])
+    assert "探针 2/2 exit0" in v["rows"][6][1]
+    assert v["mechanical_pass"] is True and v["fail_reason"] == ""
+
+
+@pytest.mark.skipif(sys.platform == "win32",
+                    reason="echo JSON+shell 引号语义 POSIX 绑定（pr_gate 为 Linux CI 侧件）")
+def test_no_machine_probes_message(monkeypatch):
+    """开关为真且触发但清单一条 machine 探针都没有：⑦红并给出点名提示。"""
+    on = {"pr_review": {"test_cmd": _TEST_CMD, "require_rehearsal": True}}
+    _review_env(monkeypatch, _pr_files(), _manifest_md(blocks=_REHEARSAL), on)
+    v = pr_gate.review_pr("o/r", 1, {})
+    assert v["rows"][-1] == ["✗", f"⑦演练 {pr_gate.NO_PROBE_MSG}"]
+    assert v["fail_reason"] == pr_gate.NO_PROBE_MSG
+
+
+def test_probe_timeout_names_probe_and_respects_budget(tmp_path):
+    """探针超时：单条超时判红并点名；总预算耗尽后下一条直接红（等于阈值即停）。"""
+    ok, why = pr_gate.run_rehearsal_probes(
+        [{"id": "V9", "verify": "sleep 5"}], str(tmp_path), budget=1)
+    assert not ok and "探针超时: V9" in why
+    ok, why = pr_gate.run_rehearsal_probes(
+        [{"id": "A", "verify": "true"}, {"id": "B", "verify": "true"}],
+        str(tmp_path), budget=0)
+    assert not ok and "探针超时: A" in why and "总预算 0s 用尽" in why
+
+
+@pytest.mark.skipif(sys.platform == "win32",
+                    reason="进程组灭树（killpg）POSIX 绑定")
+def test_probe_timeout_kills_process_group(tmp_path):
+    """W3：超时路径对进程组整树 SIGKILL——探针孙进程不留活口。探针把自己的
+    pid 写进文件（echo $$; exec sleep），超时后按 pid 精确验尸——pgrep 按
+    模式扫会被机器上无关进程（rclone 的 --retries-sleep 5s 等）误匹配。"""
+    import os as _os
+    import time as _t
+    pidfile = tmp_path / "probe.pid"
+    ok, why = pr_gate.run_rehearsal_probes(
+        [{"id": "V9", "verify": f"echo $$ > {pidfile}; exec sleep 5"}],
+        str(tmp_path), budget=1)
+    assert not ok and "探针超时: V9" in why
+    _t.sleep(0.3)
+    pid = int(pidfile.read_text().strip())
+    try:
+        _os.kill(pid, 0)
+        raise AssertionError(f"探针进程 {pid} 超时后仍存活（修前泄漏形态）")
+    except ProcessLookupError:
+        pass
+
+
+@pytest.mark.skipif(sys.platform == "win32",
+                    reason="后台子进程继承管道的 shell 语义 POSIX 绑定")
+def test_probe_background_child_leak_fixed(tmp_path):
+    """W3（D7 复现）：后台起进程的探针因继承 stdout 管道必然走到超时——
+    超时后进程组整灭，后台的 sleep 不再残留（按 $! 记下的 pid 验尸）。"""
+    import os as _os
+    import time as _t
+    pidfile = tmp_path / "bg.pid"
+    ok, why = pr_gate.run_rehearsal_probes(
+        [{"id": "V7", "verify": f"sleep 5 & echo $! > {pidfile}; echo ok"}],
+        str(tmp_path), budget=1)
+    assert not ok and "探针超时: V7" in why
+    _t.sleep(0.3)
+    bg = int(pidfile.read_text().strip())
+    try:
+        _os.kill(bg, 0)
+        raise AssertionError(f"后台子进程 {bg} 超时后仍存活（修前泄漏形态）")
+    except ProcessLookupError:
+        pass
+
+
+def test_probe_all_pass_and_nonzero_unit(tmp_path):
+    """run_rehearsal_probes 纯件：全过带计数；非零带 exit code 与输出尾行。"""
+    ok, why = pr_gate.run_rehearsal_probes(
+        [{"id": "A", "verify": "true"}], str(tmp_path), budget=10)
+    assert ok and "探针 1/1 exit0" in why
+    ok, why = pr_gate.run_rehearsal_probes(
+        [{"id": "B", "verify": "echo boom >&2; exit 2"}], str(tmp_path), budget=10)
+    assert not ok and "探针未过: B（exit 2）" in why and "boom" in why
+
+
+def test_is_doc_path_and_nondoc_trigger():
+    """文档 glob 口径：*.md / docs/** / **/docs/** / .regress/** 任一命中即文档。"""
+    assert pr_gate._is_doc_path("README.md")
+    assert pr_gate._is_doc_path("docs/guide.md")
+    assert pr_gate._is_doc_path("docs/deep/guide.md")
+    assert pr_gate._is_doc_path("src/docs/guide.md")
+    assert pr_gate._is_doc_path(".regress/manifests/x.md")
+    assert not pr_gate._is_doc_path("calc.py")
+    assert not pr_gate._is_doc_path("src/calc.md.bak")
+    assert pr_gate._has_nondoc_files(["README.md", "calc.py"])
+    assert not pr_gate._has_nondoc_files(["README.md", "docs/a.md"])
+    assert not pr_gate._has_nondoc_files([])
+
+
+def test_collect_review_blocks_per_manifest_tiers_and_probes(tmp_path):
+    """W5/W7/W1：逐清单收集——tier 显式 M/L（大小写/空白容忍）或缺失（tier
+    为 None=触发）；S/A/P/ML/列表/数字不参与；探针=kind:machine 且 verify
+    去空白后非空、非 human_check: 前缀。"""
+    mdir = tmp_path / "manifests"
+    mdir.mkdir()
+
+    def blocks_of(tier_line, fragile=""):
+        text = ("---\nid: t\nstatus: in-progress\n" + tier_line
+                + ("\nfragile_points:\n" + fragile if fragile else "")
+                + "\n---\n")
+        (mdir / "x.md").write_text(text, encoding="utf-8")
+        return pr_gate._collect_review_blocks(str(mdir), {"x.md"})["manifests"][0]
+
+    assert blocks_of("tier: M")["tier"] == "M"
+    assert blocks_of("tier: m")["tier"] == "M"
+    assert blocks_of("tier: L ")["tier"] == "L"
+    assert blocks_of("")["tier"] is None, "没写 tier=缺失（参与判定，缺省 M）"
+    assert blocks_of("tier:")["tier"] is None
+    for bad in ("tier: S", "tier: A", "tier: P", "tier: ML", "tier: '\"M\"'",
+                "tier: [M]", "tier: 3"):
+        assert blocks_of(bad)["tier"] not in ("M", "L", None), bad
+
+    ok_fp = blocks_of("tier: M", "  - {id: V1, kind: machine, verify: \" true \"}")
+    assert ok_fp["probes"] == [{"id": "V1", "kind": "machine", "verify": "true"}]
+    human_fp = blocks_of("tier: M", "  - {id: V2, kind: machine, verify: \"  human_check: 看一眼\"}")
+    assert human_fp["probes"] == [], "去空白后 human_check: 前缀=感官终验不复跑"
+    for fragile in ("  - {id: V, kind: machine, description: x}",
+                    "  - {id: V, kind: machine, verify: }",
+                    "  - {id: V, kind: machine, verify: \"   \"}",
+                    "  - {id: V, kind: machine, verify: 3}",
+                    "  - {id: V, kind: machine, verify: [true]}",
+                    "  - {id: V, kind: env, verify: \"true\"}",
+                    "  - {id: V, kind: Machine, verify: \"exit 3\"}",
+                    "  - 只是个字符串"):
+        assert blocks_of("tier: M", fragile)["probes"] == [], fragile
+
+
+def test_per_manifest_no_borrowed_evidence(tmp_path):
+    """W5：两份触发清单，M1 齐、M2 缺——⑦⑧都红并点名 M2，探针取并集实跑；
+    非触发清单（S）不参与判定。"""
+    m1 = {"name": "a.md", "tier": "M",
+          "rehearsal": {"evidence": "链接1"},
+          "independent_review": {"by": "r", "report": "p"},
+          "probes": [{"id": "V1", "verify": "true"}]}
+    m2 = {"name": "b.md", "tier": "M", "rehearsal": {},
+          "independent_review": {},
+          "probes": [{"id": "V2", "verify": "exit 4"}]}
+    blocks = {"manifests": [m1, m2]}
+    ok, why = pr_gate.check_rehearsal(blocks, str(tmp_path))
+    assert not ok and "b.md" in why and "缺 rehearsal.evidence" in why
+    ok, why = pr_gate.check_independent_review(blocks)
+    assert not ok and "b.md" in why and "independent_review.by,report" in why
+    # 证据补齐后探针并集实跑：M2 的坏探针点名（M1 的好探针救不了它）
+    m2 = dict(m2, rehearsal={"evidence": "链接2"},
+              independent_review={"by": "r", "report": "p"})
+    blocks = {"manifests": [m1, m2]}
+    ok, why = pr_gate.check_rehearsal(blocks, str(tmp_path))
+    assert not ok and "探针未过: V2" in why
+    m2 = dict(m2, probes=[{"id": "V2", "verify": "true"}])
+    blocks = {"manifests": [m1, m2]}
+    ok, why = pr_gate.check_rehearsal(blocks, str(tmp_path))
+    assert ok and "探针 2/2 exit0" in why
+    assert pr_gate.check_independent_review(blocks)[0]
+    # S 清单不参与：缺证据缺评审也不红，探针只并 M1 的
+    s_manifest = {"name": "c.md", "tier": "S", "rehearsal": {},
+                  "independent_review": {}, "probes": []}
+    ok, why = pr_gate.check_rehearsal({"manifests": [m1, s_manifest]}, str(tmp_path))
+    assert ok and "探针 1/1 exit0" in why
+    assert pr_gate.check_independent_review(
+        {"manifests": [m1, s_manifest]})[0]
+
+
+def test_check_independent_review_missing_keys_named(tmp_path):
+    """⑧ 纯件：两件齐=过；缺哪件点名哪件（by、report 空串/{{ 占位=缺）。"""
+    ok, why = pr_gate.check_independent_review({"manifests": [
+        {"name": "a.md", "tier": "M", "rehearsal": {},
+         "independent_review": {"by": "review-54", "report": "链接"}, "probes": []}]})
+    assert ok and "齐全" in why
+    ok, why = pr_gate.check_independent_review({"manifests": [
+        {"name": "a.md", "tier": "M", "rehearsal": {},
+         "independent_review": {}, "probes": []}]})
+    assert not ok and "缺 a.md: independent_review.by,report" in why
+    ok, why = pr_gate.check_independent_review({"manifests": [
+        {"name": "a.md", "tier": "M", "rehearsal": {},
+         "independent_review": {"by": "review-54", "report": "  "}, "probes": []}]})
+    assert not ok and "缺 a.md: independent_review.report" in why
+    ok, why = pr_gate.check_independent_review({"manifests": [
+        {"name": "a.md", "tier": "M", "rehearsal": {},
+         "independent_review": {"by": "review-54", "report": "{{PR 评论链接}}"},
+         "probes": []}]})
+    assert not ok and "independent_review.report" in why, "{{ 占位=未填}}"
+    assert pr_gate.check_independent_review({"manifests": []})[0]
+
+
+def test_template_placeholder_values_fail_judges(tmp_path):
+    """W4：模板两块的真值字面量已改 {{...}} 占位——照模板建单解析出的
+    frontmatter 不得直接通过⑦⑧（修前 evidence/by/report 是像真值的字面量，
+    建单即空过）。"""
+    tpl = os.path.join(pr_gate.REPO_ROOT, "templates", "regress-manifest.md")
+    data = pr_gate.parse_frontmatter(tpl) or {}
+    assert "{{" in (data.get("rehearsal") or {}).get("evidence", "")
+    blocks = {"manifests": [{"name": "tpl.md", "tier": "M",
+                             "rehearsal": data.get("rehearsal") or {},
+                             "independent_review": data.get("independent_review") or {},
+                             "probes": [{"id": "V", "verify": "true"}]}]}
+    ok, why = pr_gate.check_rehearsal(blocks, str(tmp_path))
+    assert not ok and "rehearsal.evidence" in why, "模板占位当证据=空过"
+    ok, why = pr_gate.check_independent_review(blocks)
+    assert not ok and "independent_review" in why
+    assert not pr_gate._filled("{{PR 评论链接}}")
+    assert pr_gate._filled("真实链接")
+
+
+def test_escalation_hint_teaches_78_failures():
+    """W8：⑦⑧四种失败原因各附「怎么补」教学行；其余非判据失败保持静默。"""
+    h = pr_gate.escalation_hint("缺 rehearsal.evidence: a.md")
+    assert "怎么补" in h and "rehearsal.evidence" in h and "真实数据" in h
+    h = pr_gate.escalation_hint(pr_gate.NO_PROBE_MSG)
+    assert "怎么补" in h and "kind: machine" in h
+    h = pr_gate.escalation_hint("探针未过: V8（exit 3）")
+    assert "怎么补" in h and "改动前红" in h
+    h = pr_gate.escalation_hint("探针超时: V9（>60s，预算余 60s）")
+    assert "怎么补" in h and "自己能结束" in h
+    h = pr_gate.escalation_hint("缺 b.md: independent_review.by,report")
+    assert "怎么补" in h and "independent_review" in h
+    assert pr_gate.escalation_hint("PR 内无清单验收行") == ""
+    assert pr_gate.escalation_hint("") == ""
+    assert pr_gate.escalation_hint("hermetic 3/4") == ""
+    h = pr_gate.escalation_hint("判据含糊(不可机械化): 「当 X」")
+    assert "转写配方" in h, "既有判据教学不回退"
+
+
+@pytest.mark.skipif(sys.platform == "win32",
+                    reason="SIGTERM/killpg 进程组语义 POSIX 绑定")
+def test_sigterm_cleans_tmp_dir_and_probe_tree(tmp_path):
+    """W3：评审在探针运行中吃 SIGTERM——进程退出、prgate-* 临时目录清空、
+    探针孙进程不留活口（修前 rc=-15 + prgate-* 目录残留 + sleep 存活，
+    /tmp/rg-review-B6mRLn probe_signal 实录）。探针把 pid 写文件，按 pid
+    验尸——pgrep 按模式扫会被机器上无关 cmdline 误匹配。"""
+    import glob as _glob
+    import os as _os
+    import signal as _sig
+    import subprocess as _sp
+    import time as _t
+    child_tmp = tmp_path / "tmp"
+    child_tmp.mkdir()
+    pidfile = tmp_path / "probe.pid"
+    repo = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    script = r'''
+import json, os, subprocess, sys
+REPO, PIDFILE = sys.argv[1], sys.argv[2]
+sys.path.insert(0, os.path.join(REPO, "scripts"))
+sys.path.insert(0, os.path.join(REPO, "hooks", "scripts", "lib"))
+import pr_gate
+_real = subprocess.run
+MID = "REGRESS-261201-aaaa1111"
+PROBE = "echo $$ > %s; exec sleep 30" % PIDFILE
+manifest = ("---\nid: %s\nstatus: in-progress\ntier: M\n"
+            "planned_changes:\n  - {id: F1, file: calc.py}\n"
+            "fragile_points:\n  - {id: V1, kind: machine, verify: '%s'}\n"
+            "rehearsal:\n  evidence: 链接\n"
+            "independent_review:\n  {by: r54, report: 链接}\n"
+            "---\n\n## 验收标准（EARS）\n\n- When x，Then 全绿 3/3 全绿\n"
+            ) % (MID, PROBE)
+meta = {"title": MID, "body": "## 背景\nx\n## 改动\ny\n## 验证\nz",
+        "files": [{"path": ".regress/manifests/%s.md" % MID}, {"path": "calc.py"}],
+        "additions": 1, "deletions": 0, "reviews": [], "mergeable": "MERGEABLE",
+        "author": {"login": "w"}, "headRefOid": "h1"}
+def fake(args, **kw):
+    if args[:2] == ["git", "clone"]:
+        wt = args[-1]
+        os.makedirs(os.path.join(wt, ".regress", "manifests"))
+        open(os.path.join(wt, ".regress", "manifests", MID + ".md"), "w",
+             encoding="utf-8").write(manifest)
+        open(os.path.join(wt, ".regress", "config.json"), "w").write(json.dumps(
+            {"pr_review": {"test_cmd": "echo '{\"passed\": 3, \"total\": 3}'",
+                            "require_rehearsal": True,
+                            "require_independent_review": True}}))
+        open(os.path.join(wt, "calc.py"), "w").write("x\n")
+        return subprocess.CompletedProcess(args, 0, "", "")
+    if args and args[0] == "git":
+        return subprocess.CompletedProcess(args, 0, "", "")
+    return _real(args, **kw)
+pr_gate._gh = lambda a, timeout=60: json.dumps(meta)
+pr_gate.subprocess.run = fake
+pr_gate.review_pr("o/r", 1, {})
+'''
+    env = dict(os.environ)
+    env["TMPDIR"] = str(child_tmp)
+    proc = _sp.Popen([sys.executable, "-c", script, repo, str(pidfile)],
+                     env=env, stdout=_sp.DEVNULL, stderr=_sp.PIPE)
+    deadline = _t.time() + 20
+    while _t.time() < deadline:
+        if pidfile.exists() and pidfile.read_text().strip():
+            break
+        _t.sleep(0.05)
+    assert pidfile.exists() and pidfile.read_text().strip(), \
+        "探针没起来（夹具坏了）：stderr=" + proc.stderr.read().decode("utf-8", "replace")[-300:]
+    probe_pid = int(pidfile.read_text().strip())
+    _t.sleep(0.3)
+    proc.send_signal(_sig.SIGTERM)
+    rc = proc.wait(timeout=15)
+    _t.sleep(0.5)
+    assert rc == -_sig.SIGTERM, f"子进程应死于 SIGTERM，实际 rc={rc}"
+    left = _glob.glob(os.path.join(str(child_tmp), "prgate-*"))
+    assert not left, f"SIGTERM 后临时目录残留: {left}"
+    try:
+        _os.kill(probe_pid, 0)
+        raise AssertionError(f"SIGTERM 后探针进程 {probe_pid} 仍存活（修前泄漏形态）")
+    except ProcessLookupError:
+        pass
+
+
+def test_sweep_probe_fail_seals_same_head_no_rerun(monkeypatch, tmp_path):
+    """判据⑦红=escalate 终态：同 head 下一轮不再进 review_pr——探针不重跑
+    （沿用 _review_state 按头封口，与 hermetic 同一节律）。"""
+    calls = {"n": 0}
+
+    def _fail(repo, n, cfg):
+        calls["n"] += 1
+        return {"mechanical_pass": False, "mode": "auto-merge", "conflict": False,
+                "fail_reason": "探针未过: V8（exit 3）"}
+
+    pr = {"number": 7, "headRefOid": "h1", "mergeable": "MERGEABLE"}
+    gh_calls, journals, st_path = _sweep_env(monkeypatch, tmp_path, pr, _fail)
+    assert pr_gate.sweep() == 1
+    assert calls["n"] == 1
+    assert _json.load(open(st_path))["o/r#7"]["verdict"] == "escalate"
+    n_calls = len(gh_calls)
+    pr_gate.sweep()
+    assert calls["n"] == 1, "同头封口：探针不重跑"
+    assert len(gh_calls) == n_calls + 1  # 仅 pr list 枚举

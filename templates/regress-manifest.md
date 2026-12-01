@@ -57,6 +57,7 @@ boundary:              # 开发边界（hook 事前拦截越界 Edit/Write；tra
 fragile_points:        # 公理一：穷举致使失败的关键脆弱点，逐个挂牌
   - id: V1
     kind: env          # env | dependency | resource | data | concurrency | api | oracle | sensory | product | arch
+                       # kind: machine=不变量探针（pr_review.require_rehearsal 仓的判据⑦原料，verify 是可实跑命令）
     description: "{{FRAGILE_DESCRIPTION}}"
     # verify 命令的 cwd=工作区根（门禁 5.6 复验位）——验仓内文件须带
     # cd <仓目录> && 前缀，否则复验时 FileNotFoundError 假红（run2 起已知坑）
@@ -65,6 +66,15 @@ fragile_points:        # 公理一：穷举致使失败的关键脆弱点，逐�
     # status 行禁带行内注释（P1#12 病例：行尾 # 让 open 检测恒不中=公理一静默失效）
     # 流转：open=未挂牌(禁提交) / locked=verify已通过 / flagged=带病挂牌
     status: open
+rehearsal:             # 两块都可选（v2.8.49：M/L 且含代码改动的工单要填，不填整块删——pr_review.require_rehearsal 为真的仓，PR 机械评审判据⑦；{{...}} 占位原样照抄=未填=判据红）
+  real_data: "{{真实数据的来源与拷贝命令}}"
+  adversarial: {顺序: "{{错误顺序场景}}", 坏输入: "{{坏输入场景}}", 丢失: "{{丢失场景}}", 并发: "{{并发场景}}", 重复: "{{重复场景}}", 中断: "{{中断场景}}"}
+  evidence: "{{PR 评论链接或日志路径}}"
+  probes_passed: "0/0"   # 人读记录（闸不复读——判据⑦在 hermetic 克隆自己重跑探针；/regress-verify 逐条跑 kind: machine 探针后回写，形如 3/3）
+independent_review:    # 送审前独立审查的落产物（pr_review.require_independent_review 为真的仓，判据⑧；{{...}} 占位原样照抄=未填=判据红）
+  by: "{{审查者，如 review-54}}"
+  report: "{{PR 评论链接}}"
+  findings: {高: 0, 中: 0, 低: 0}
 adr: ""                # 关联 ADR（v1.35）：重大选型必填 .regress/adr/NNN-标题.md 路径，小改动留空
 test_results: {}
 created_at: "{{DATE}}"

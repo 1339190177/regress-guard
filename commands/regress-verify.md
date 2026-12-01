@@ -55,7 +55,11 @@ allowed-tools: Read, Write, Edit, Bash
 
 活跃清单 frontmatter 里有 `fragile_points` 时，测试之外还要逐条拿证据：
 
-1. 逐条执行 `verify` 命令（必须非交互、有 exit code）
+1. 逐条执行 `verify` 命令（必须非交互、有 exit code）。清单有 `rehearsal` 块时，
+   逐条跑 `fragile_points` 里 `kind: machine` 的探针并把通过数写回
+   `rehearsal.probes_passed`（形如 `3/3`）——推 PR 前真实演练的证据件。
+   注意 `probes_passed` 只是**人读记录**：PR 机械评审判据⑦在 hermetic 克隆
+   自己重跑探针，闸不读这个数
 2. 通过 → 回写该条 `status: locked`（证据 = 命令 + exit 0，不是"我觉得没问题"）
 3. 失败 → **先查该条的 `rescue:` 字段和正文「报错自救」表**（为这个错准备的自救命令，
    跑完再重试 verify）；仍失败保持 `open`，失败输出贴进报告；自己能修就修完重跑，
