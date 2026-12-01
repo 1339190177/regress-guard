@@ -656,14 +656,33 @@ def is_compound_stage_commit(tool_input_str):
 def find_regress_dir():
     """从多个来源查找 .regress/ 目录。
 
-    查找顺序：
-    1. CLAUDE_PROJECT_DIR / ZCODE_PROJECT_DIR（ZCode 传入的工作目录）
-    2. git rev-parse --show-toplevel（当前 git 仓库根）→ 看它有没有 .regress/
-    3. 从 git root 向上逐级查找（支持 monorepo：.regress/ 在父目录）
+    查找顺序（批253.2 起 cwd 所在 git 顶层自带 .regress/ 时最优先）：
+    1. cwd 的 git 顶层，**当且仅当它自带 .regress/**（linked 作业树场景：
+       harness 注入的 env 锚点常指主仓根，而暂存内容与要测的树都在 cwd
+       所在作业树——门禁的 project_dir、测试、缓存键、暂存读取必须同仓；
+       旧序 env 最优先，锚点在主仓根的会话从作业树跑门禁，测试量的是主仓
+       的树，预检落的缓存键还被作业树的正式提交撞中=内容没测过就放行）。
+       祖先链不提前：无关 cwd 的祖先链可能撞上别的治理仓抢走 env。
+    2. CLAUDE_PROJECT_DIR / ZCODE_PROJECT_DIR（会话锚点：默认兜底位）
+    3. git rev-parse（cwd）→ 祖先链（monorepo：.regress/ 在父目录）
     4. 当前工作目录
     """
     # 收集候选目录
     candidates = []
+    # 批253.2：cwd 所在 git 顶层**自带 .regress/**（linked 作业树）时最优先
+    # ——env 锚点常指主仓根，暂存与要测的树都在 cwd 所在作业树。只提顶层、
+    # 不提祖先链：无关 cwd 的祖先链可能撞上别的治理仓抢走 env（实测：pytest
+    # 从源仓根起子进程、env 指 tmp 项目，仓根上溯撞外层 .regress）。
+    try:
+        import subprocess
+        r = subprocess.run(
+            ["git", "-C", os.getcwd(), "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, timeout=5)
+        cwd_top = r.stdout.strip() if r.returncode == 0 else ""
+    except Exception:
+        cwd_top = ""
+    if cwd_top and os.path.isdir(os.path.join(cwd_top, ".regress")):
+        candidates.append(cwd_top)
     env_dir = (
         os.environ.get("ZCODE_PROJECT_DIR")
         or os.environ.get("CLAUDE_PROJECT_DIR")

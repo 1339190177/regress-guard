@@ -154,11 +154,15 @@ def test_monorepo_finds_parent_regress(project, tmp_path):
     (rg / "manifests" / "R1.md").write_text(
         "---\nid: R1\nstatus: in-progress\nplanned_changes: []\n---\n", encoding="utf-8"
     )
-    # 把 git 项目移进 monorepo 子目录
+    # 把 git 项目移进 monorepo 子目录（.regress 留在 proj——场景是
+    # 「.regress 只在父目录」；server 自带 .regress 的话批253.2 新语义
+    # 会正确地优先 cwd 所在仓，那是另一条用例的事）
     sub = parent / "server"
     sub.mkdir()
     import shutil
     for item in os.listdir(project):
+        if item == ".regress":
+            continue
         shutil.move(str(project / item), str(sub / item))
 
     code, err, _ = run_guard("git commit -m 改动（R1）", parent, cwd=sub)
@@ -2832,3 +2836,70 @@ def test_a1_dormant_rule_does_not_swallow_blocking_ones(project):
                for ev, r in pairs)
     assert not any(ev == "commit_blocked" and r == "message_no_count_claim"
                    for ev, r in pairs), "休眠规则改记 commit_warned"
+
+
+# ─── 批253.2（sess_8a6ba080 可靠性缺陷）：linked 作业树优先于 env 锚点 ────
+# 病例：harness 注入的 env 锚点在主仓根，会话从作业树跑门禁——旧序 env 最
+# 优先，project_dir 永远是主仓根：测试量的是主仓的树；叠加 A4 预检缓存，
+# 作业树正式提交算出同键命中缓存=内容没测过就放行。boundary_guard 的祖先
+# 链锚点是另一件事（作业树清单经主仓 work/<短名>/ 前缀副本可见），不动。
+
+sys.path.insert(0, os.path.abspath(os.path.join(
+    os.path.dirname(__file__), "..", "hooks", "scripts")))
+import pre_commit_guard as pcg  # noqa: E402  模块级导入（main 不自动跑）
+
+
+def _mk_worktree_pair(tmp_path):
+    """仓 A（.regress + git + runner）+ linked 作业树 B（自带 .regress）。
+    B 的树与 A 不同（多 test_wt.py），B 的索引与 A 独立（worktree 语义）。"""
+    import subprocess as sp
+    a = _mk_project(tmp_path / "mainA")
+    _passing_runner(a)
+    b_path = tmp_path / "wt" / "merge-verify"
+    b_path.parent.mkdir(parents=True)
+    sp.run(["git", "-C", str(a), "worktree", "add", "-b", "wt-b",
+            str(b_path)], check=True, capture_output=True)
+    rg = b_path / ".regress"
+    rg.mkdir()
+    (rg / "config.json").write_text('{"strict": true}', encoding="utf-8")
+    (b_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    (b_path / "test_wt.py").write_text("def test_wt():\n    assert True\n",
+                                       encoding="utf-8")
+    return a, b_path
+
+
+def test_find_regress_dir_prefers_cwd_worktree_over_env(tmp_path, monkeypatch):
+    """验收(1)：env 指向仓 A、cwd 在 A 的 linked 作业树 B（都有 .regress/）
+    → find_regress_dir() 返回 B。"""
+    a, b = _mk_worktree_pair(tmp_path)
+    monkeypatch.setenv("ZCODE_PROJECT_DIR", str(a))
+    monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
+    monkeypatch.chdir(b)
+    d, rd = pcg.find_regress_dir()
+    assert os.path.abspath(d) == os.path.abspath(b), (d, b)
+    assert os.path.isdir(os.path.join(rd, "manifests")) or os.path.isdir(rd)
+
+
+def test_find_regress_dir_env_fallback_when_cwd_not_git(tmp_path, monkeypatch):
+    """验收(2)：env 有值但 cwd 不在 git 仓 → 返回 env 推出的根（原兜底）。"""
+    a = _mk_project(tmp_path / "mainA")
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    monkeypatch.setenv("ZCODE_PROJECT_DIR", str(a))
+    monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
+    monkeypatch.chdir(plain)
+    d, _rd = pcg.find_regress_dir()
+    assert os.path.abspath(d) == os.path.abspath(a), (d, a)
+
+
+def test_a4_precheck_cache_key_isolated_between_worktrees(tmp_path):
+    """验收(3)：作业树与主仓树不同时，预检缓存互不命中——A 预检落缓存后
+    B（env=A、cwd=B）必须真跑，B 第二次才命中 B 自己的条目。"""
+    a, b = _mk_worktree_pair(tmp_path)
+    rc1, err1, _ = _run_precheck(a, "改动（R1）")
+    assert rc1 == 0 and "♻️" not in err1, err1
+    rc2, err2, _ = _run_precheck(a, "改动（R1）", cwd=b)
+    assert rc2 == 0, err2
+    assert "♻️" not in err2, "作业树不得命中主仓的缓存条目"
+    rc3, err3, _ = _run_precheck(a, "改动（R1）", cwd=b)
+    assert rc3 == 0 and "♻️" in err3, "同仓第二次应命中自己的缓存"
