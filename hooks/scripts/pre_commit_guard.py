@@ -653,26 +653,30 @@ def is_compound_stage_commit(tool_input_str):
     return False
 
 
-def find_regress_dir():
+def find_regress_dir(prefer_dir=""):
     """从多个来源查找 .regress/ 目录。
 
-    查找顺序（批253.2 起 cwd 所在 git 顶层自带 .regress/ 时最优先）：
-    1. cwd 的 git 顶层，**当且仅当它自带 .regress/**（linked 作业树场景：
-       harness 注入的 env 锚点常指主仓根，而暂存内容与要测的树都在 cwd
-       所在作业树——门禁的 project_dir、测试、缓存键、暂存读取必须同仓；
-       旧序 env 最优先，锚点在主仓根的会话从作业树跑门禁，测试量的是主仓
-       的树，预检落的缓存键还被作业树的正式提交撞中=内容没测过就放行）。
-       祖先链不提前：无关 cwd 的祖先链可能撞上别的治理仓抢走 env。
+    查找顺序（批253.2 起 cwd 所在 git 顶层自带 .regress/ 时最优先；
+    批253.4 起 prefer_dir——钩子路径传 _git_top(_commit_dir())——排最前）：
+    0. prefer_dir：调用方已知的提交所在仓顶层（钩子进程 cwd 是会话锚点，
+       不是提交所在目录——harness 起钩子时 cwd=主仓根，载荷 tool_input.cwd
+       才指向 linked 作业树）。仅当它**自带 .regress/** 时生效，否则忽略。
+    1. cwd 的 git 顶层，**当且仅当它自带 .regress/**（CLI/进程 cwd 真在
+       作业树的场景；祖先链不提前——无关 cwd 的祖先链可能撞上别的治理仓）。
     2. CLAUDE_PROJECT_DIR / ZCODE_PROJECT_DIR（会话锚点：默认兜底位）
     3. git rev-parse（cwd）→ 祖先链（monorepo：.regress/ 在父目录）
     4. 当前工作目录
     """
     # 收集候选目录
     candidates = []
-    # 批253.2：cwd 所在 git 顶层**自带 .regress/**（linked 作业树）时最优先
-    # ——env 锚点常指主仓根，暂存与要测的树都在 cwd 所在作业树。只提顶层、
-    # 不提祖先链：无关 cwd 的祖先链可能撞上别的治理仓抢走 env（实测：pytest
-    # 从源仓根起子进程、env 指 tmp 项目，仓根上溯撞外层 .regress）。
+    # 批253.4：钩子路径的提交所在仓（载荷 cwd / cd 段改写推出的顶层）——
+    # 仅当自带 .regress/ 时最优先（review54 复验：钩子进程 cwd=会话锚点=
+    # 主仓根，载荷指向作业树，旧序取主仓根=测试/缓存/探针全对错仓）。
+    if prefer_dir and os.path.isdir(os.path.join(prefer_dir, ".regress")):
+        candidates.append(os.path.normcase(os.path.abspath(prefer_dir)))
+    # 批253.2：cwd 所在 git 顶层**自带 .regress/**（CLI 从作业树跑）时次优先
+    # ——只提顶层、不提祖先链：无关 cwd 的祖先链可能撞上别的治理仓抢走 env
+    # （实测：pytest 从源仓根起子进程、env 指 tmp 项目，仓根上溯撞外层 .regress）。
     try:
         import subprocess
         r = subprocess.run(
@@ -1010,8 +1014,45 @@ def main():
     if not is_git_commit(raw_input):
         emit_pass()
 
+    # ─── 批253.4：提交所在仓顶层（载荷 cwd / cd 段改写推出）──────────
+    # 定义提前到 project_dir 解析之前——钩子进程的 cwd 是会话锚点（harness
+    # 起，常=主仓根），不是提交所在目录；review54 复验：锚点在主仓的会话从
+    # 作业树提交，钩子 project_dir 取了主仓根 → 脆弱点探针/测试/缓存全对错
+    # 仓。_commit_dir 原本就在批246 节定义（暂存清单用它），这里只是提前。
+    def _commit_dir():
+        """提交命令的工作目录：载荷 tool_input.cwd → 顶层 cwd → 进程 cwd；再按
+        命令里提交之前的 cd 段逐段改写。"""
+        ti = _pl.get("tool_input") if isinstance(_pl, dict) else None
+        cur = ""
+        if isinstance(ti, dict):
+            cur = str(ti.get("cwd") or "")
+        if not cur and isinstance(_pl, dict):
+            cur = str(_pl.get("cwd") or "")
+        if not cur or not os.path.isdir(cur):
+            cur = os.getcwd()
+        cmd = str(ti.get("command") or "") if isinstance(ti, dict) else ""
+        for seg in re.split(r"&&|\|\||;|\n|\|", cmd):
+            if re.search(r"\b(?:git|hub)\s+(?:commit|ci)\b", seg):
+                break                      # 提交之后的 cd 与提交位置无关
+            m = re.match(r"\s*cd\s+(.+?)\s*$", seg)
+            if m:
+                arg = os.path.expanduser(m.group(1).strip().strip("\"'"))
+                if arg and arg != "-":
+                    cur = arg if os.path.isabs(arg) else os.path.join(cur, arg)
+        return cur if os.path.isdir(cur) else os.getcwd()
+
+    def _git_top(d):
+        """d 所在 git 仓的顶层（规范大小写）；不是 git 仓或查不了返回空串。"""
+        try:
+            r = subprocess.run(["git", "-C", d, "rev-parse", "--show-toplevel"],
+                               capture_output=True, text=True, timeout=5)
+            top = (r.stdout or "").strip() if r.returncode == 0 else ""
+            return os.path.normcase(os.path.abspath(top)) if top else ""
+        except Exception:
+            return ""
+
     # ─── 2. 定位项目 + .regress/ ──────────────────────
-    project_dir, regress_dir = find_regress_dir()
+    project_dir, regress_dir = find_regress_dir(prefer_dir=_git_top(_commit_dir()))
     if not regress_dir:
         emit_pass()  # 未接入的项目（找不到 .regress/）
     _NOTIFY_STATE["project_dir"] = project_dir  # blocked 推送上下文（P1#5）
@@ -1293,39 +1334,8 @@ def main():
     # 仓发生是事实：从钩子载荷的工作目录取 git 顶层，不靠清单声明去推。
     _vision_cache = None
 
-    def _commit_dir():
-        """提交命令的工作目录：载荷 tool_input.cwd → 顶层 cwd → 进程 cwd；再按
-        命令里提交之前的 cd 段逐段改写。"""
-        ti = _pl.get("tool_input") if isinstance(_pl, dict) else None
-        cur = ""
-        if isinstance(ti, dict):
-            cur = str(ti.get("cwd") or "")
-        if not cur and isinstance(_pl, dict):
-            cur = str(_pl.get("cwd") or "")
-        if not cur or not os.path.isdir(cur):
-            cur = os.getcwd()
-        cmd = str(ti.get("command") or "") if isinstance(ti, dict) else ""
-        for seg in re.split(r"&&|\|\||;|\n|\|", cmd):
-            if re.search(r"\b(?:git|hub)\s+(?:commit|ci)\b", seg):
-                break                      # 提交之后的 cd 与提交位置无关
-            m = re.match(r"\s*cd\s+(.+?)\s*$", seg)
-            if m:
-                arg = os.path.expanduser(m.group(1).strip().strip("\"'"))
-                if arg and arg != "-":
-                    cur = arg if os.path.isabs(arg) else os.path.join(cur, arg)
-        return cur if os.path.isdir(cur) else os.getcwd()
-
-    def _git_top(d):
-        """d 所在 git 仓的顶层（规范大小写）；不是 git 仓或查不了返回空串。"""
-        try:
-            r = subprocess.run(["git", "-C", d, "rev-parse", "--show-toplevel"],
-                               capture_output=True, text=True, timeout=5)
-            top = (r.stdout or "").strip() if r.returncode == 0 else ""
-            return os.path.normcase(os.path.abspath(top)) if top else ""
-        except Exception:
-            return ""
-
     def _sub_staged(sub):
+        """子仓的暂存清单（子仓相对路径，去掉 .regress/）。"""
         """子仓的暂存清单（子仓相对路径，去掉 .regress/）。"""
         try:
             r = subprocess.run(["git", "-C", sub, "diff", "--cached", "--name-only"],

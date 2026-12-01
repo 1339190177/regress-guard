@@ -2905,3 +2905,98 @@ def test_a4_precheck_cache_key_isolated_between_worktrees(tmp_path):
     assert "♻️" not in err2, "作业树不得命中主仓的缓存条目"
     rc3, err3, _ = _run_precheck(a, "改动（R1）", cwd=b)
     assert rc3 == 0 and "♻️" in err3, "同仓第二次应命中自己的缓存"
+
+
+# ─── 批253.4（review54 复验❌）：钩子路径 project_dir 跟随载荷 cwd ──────────
+# 钩子进程的 cwd 是会话锚点（harness 起，常=主仓根），不是提交所在目录；
+# 门禁从载荷 tool_input.cwd / cd 段推出的提交所在仓（自带 .regress/）必须
+# 优先——否则脆弱点探针/测试/缓存全对主仓，暂存清单却来自作业树。
+
+def _hook_call(tmp_path, a, b, payload_cwd, cmd, extra_env=None):
+    """直接喂钩子：进程 cwd=a（会话锚点=主仓根）、env=a、载荷 cwd=payload_cwd。"""
+    import pathlib
+    import tempfile
+    a, b = str(a), str(b)
+    p = pathlib.Path(tempfile.mkdtemp(prefix="hookcall-", dir=str(tmp_path)))
+    env = dict(os.environ)
+    env.pop("CLAUDE_SESSION_ID", None)
+    env.pop("ZCODE_SESSION_ID", None)
+    env["CLAUDE_PROJECT_DIR"] = a
+    env["ZCODE_PROJECT_DIR"] = a
+    env.update(extra_env or {})
+    payload = {"tool_name": "Bash",
+               "tool_input": {"command": cmd, "cwd": payload_cwd}}
+    return subprocess.run(
+        [sys.executable, GUARD],
+        input=json.dumps(payload), capture_output=True, text=True,
+        encoding="utf-8", errors="replace", env=env, cwd=a, timeout=60)
+
+
+def _wt_pair_two_manifests(tmp_path):
+    """仓 A（清单 RA，S 档有 runner）+ linked 作业树 B（清单 RB，in-progress
+    无 runner）——project_dir 取到 B 时，阻断话术归因 RB 且 history 落 B。"""
+    import subprocess as sp
+    a = _mk_project(tmp_path / "mainA")
+    _passing_runner(a)
+    b = tmp_path / "wt" / "merge-verify"
+    b.parent.mkdir(parents=True)
+    sp.run(["git", "-C", str(a), "worktree", "add", "-b", "wt-h",
+            str(b)], check=True, capture_output=True)
+    rg = b / ".regress"
+    rg.mkdir()
+    (rg / "config.json").write_text('{"strict": true}', encoding="utf-8")
+    (rg / "manifests").mkdir()
+    (rg / "manifests" / "RB.md").write_text(
+        "---\nid: RB\nstatus: in-progress\ntier: S\nrollback: git revert 即回滚\n"
+        'planned_changes:\n  - id: F1\n    file: "src/one.js"\n'
+        "actual_changes: []\n---\n", encoding="utf-8")
+    (b / "src").mkdir(exist_ok=True)
+    (b / "src" / "one.js").write_text("x = 1\n", encoding="utf-8")
+    sp.run(["git", "-C", str(b), "add", "src/one.js"], cwd=str(b), check=True)
+    return a, b
+
+
+def test_hook_project_dir_follows_payload_cwd(tmp_path):
+    """验收①：钩子载荷 tool_input.cwd=B（作业树）、命令无 cd 段、进程 cwd=A、
+    env=A → project_dir=B（阻断归因 RB、history 落 B，不落 A）。"""
+    import subprocess as sp
+    a, b = _wt_pair_two_manifests(tmp_path)
+    r = _hook_call(tmp_path, a, b, payload_cwd=str(b),
+                   cmd="git commit -m 提交（RB）；1/1")
+    assert r.returncode == 2, r.stderr
+    # RB 清单无 runner → 阻断话术来自 B（A 有 runner，若 project_dir 错取 A
+    # 则走放行路径且 history 落 A）
+    assert "未检测到测试运行器" in r.stderr, r.stderr[:400]
+    ev_b = [(e.get("event"), e.get("reason")) for e in read_history(b)]
+    assert any(ev == "commit_blocked" and rs == "no_test_runner"
+               for ev, rs in ev_b), ev_b
+    assert read_history(a) == [], "主仓不得被写 history"
+
+
+def test_hook_project_dir_follows_cd_segment(tmp_path):
+    """验收②：命令含 `cd <B> && git commit`、载荷 cwd=A → _commit_dir 按提交
+    之前的 cd 段改写到 B → project_dir=B。"""
+    a, b = _wt_pair_two_manifests(tmp_path)
+    r = _hook_call(tmp_path, a, b, payload_cwd=str(a),
+                   cmd=f"cd {b} && git commit -m 提交（RB）；1/1")
+    assert r.returncode == 2, r.stderr
+    assert "未检测到测试运行器" in r.stderr, r.stderr[:400]
+    ev_b = [(e.get("event"), e.get("reason")) for e in read_history(b)]
+    assert any(ev == "commit_blocked" and rs == "no_test_runner"
+               for ev, rs in ev_b), ev_b
+    assert read_history(a) == [], "主仓不得被写 history"
+
+
+def test_hook_project_dir_falls_back_to_env_when_payload_elsewhere(tmp_path):
+    """载荷 cwd 不带 .regress/（非接入目录）→ prefer_dir 被忽略，回 env 锚点
+    （旧行为兜底面保持）。"""
+    a, b = _wt_pair_two_manifests(tmp_path)
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    r = _hook_call(tmp_path, a, b, payload_cwd=str(plain),
+                   cmd="git commit -m 提交（RA）；1/1")
+    # project_dir=A：A 的 S 档清单 + runner 齐备 → 归因 RA；staged（B 里的
+    # src/one.js 在 A 仓不存在）→ 无暂存 → 无清单暂存 → 放行（no_active
+    # 或 staging 缺失），无论如何 history 只落 A 不落 B
+    assert read_history(b) == [], "载荷不在接入目录时不得写作业树 history"
+    assert "RB" not in r.stderr
