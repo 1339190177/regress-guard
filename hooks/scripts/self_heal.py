@@ -77,6 +77,7 @@ REQUIRED_LIB_FILES = [
     "gate_dormancy.py",  # 批239：门禁休眠与唤醒（缺失则门禁按不动作处理，照拦）
     "redproof.py",  # 批240：红证配对工具（显式调用的标定工具，不在钩子路径上）
     "redact.py",  # 批243：脱敏（失败摘录与提交信息都过它；缺失时摘录整段不带、提交信息照出）
+    "doc_only.py",  # 批254：纯文档提交跳过全套的分类器（门禁静态段与预检导入；缺失则门禁启动即 ImportError）
 ]
 REQUIRED_COMMANDS = [
     "regress-init", "regress-plan", "regress-track", "regress-verify",

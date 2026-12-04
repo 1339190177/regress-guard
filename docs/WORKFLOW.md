@@ -601,6 +601,24 @@ full_calibration` 的 **base_head 去重**计数（amend/同树重试的重复�
 校准。归档轮转计数变小 → 校准偏早触发=保守向可接受。校准跑全量 → 行尾
 计数对账走常规路径（不豁免）。仅在 incremental 开启时生效。
 
+## 纯文档跳全套（v2.8.51 批254：领航治理提交不再前台等 7～15 分钟）
+
+**默认生效**：暂存文件**全部**命中 `test_runner.doc_only_paths` 的提交不跑测试
+运行器，只做静态检查（`--precheck` 同样秒回）。病例（通途 2026-12-04 复测）：
+领航每回治理文档提交都触发全套，并入后 16 次前台 `git commit` 共 5～14 分钟/次。
+
+- 范围默认窄：`docs/治理/**`、`docs/fitness/**`、`docs/计划/**`、
+  `.regress/manifests/**`、`device-access-platform/docs/fitness/**`、
+  `device-access-platform/.regress/manifests/**`、`AGENTS.md`；被测试读取的文档
+  面（如 `docs/验收`）不在内。`test_runner.doc_only_paths` 可覆盖（置空＝关闭）。
+- **不确定就全跑**：任一文件不在范围、删除/重命名/符号链接/子模块/冲突态、
+  merge/rebase/cherry-pick/revert 进行态、暂存为空、git 报错——都照跑全套。
+- `test_runner.doc_only_mode`：`skip`（默认）｜`observe`（只留痕照跑，回退位）。
+- 诚实面：commit_passed 事件 `cached="doc_only"`＋note `doc_only_skip`；行尾
+  计数不对账（note `count_note_doc_only`）；清单盖章 `test_result` 写
+  「纯文档提交未跑全套」而不是 0/0。预检提示行尾计数沿用最近一次全量实测数。
+- 仍照跑的：held-out 束（只看 hooks/ scripts/ 暂存）、验收入环留痕、全部静态检查。
+
 ## 并行测试档（v1.106.0 批157：16 核闲置跑 118s 串行的对症药）
 
 **opt-in**：config `test_runner.parallel` —— `true` = `-n auto`；正整数 =

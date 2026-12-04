@@ -2090,19 +2090,53 @@ def main():
     print("REGRESS-GUARD: 正在运行测试...", file=sys.stderr)
     # v1.85 测试结果缓存（074）：同树重试三跑全量是最大浪费；顾问裁=优化位非安全
     # 边界。命中只替代 6 节全量，6.5 验收入环照跑——验收读的是清单不是树。
-    _cache_hit = None
-    _calib = False  # 批157：命中/未命中两路共读（commit_passed 的 note 字段）
+    # ─── 批254（v2.8.51）纯文档跳全套 ────────────────────────────
+    # 人类 2026-12-04 批准：暂存文件全部命中 test_runner.doc_only_paths 的提交
+    # 不跑测试运行器（静态检查照旧）。不确定就全跑——分类器任何异常、删除/
+    # 重命名/符号链接/子模块/合并进行态/暂存为空都不算纯文档（顾问预审同向）。
+    # doc_only_mode=observe：只留痕照跑（上线观察期的回退位）。
+    _doc = None
     try:
-        from test_cache import lookup as _tc_lookup
-        _cache_hit = _tc_lookup(project_dir, regress_dir)
+        from doc_only import classify as _doc_classify
+        _doc = _doc_classify(project_dir, config)
     except Exception:
-        _cache_hit = None  # 缓存是增强不是依赖，任何异常=旁路
+        _doc = None  # 分类是增强位：任何异常＝照跑全套
+    if _doc and _doc.get("skip"):
+        _cache_hit = {"result": {"status": "pass", "runner": "none",
+                                 "passed": 0, "total": 0, "skipped": 0},
+                      "key": "doc-only", "age_min": 0}
+    elif _doc and _doc.get("would_skip"):
+        record(regress_dir, "note", manifest_id, note="doc_only_observe",
+               files=_doc.get("count"), mode=_doc.get("mode"))
+        print("REGRESS-GUARD (note): 本提交为纯文档（observe 模式）——仍照跑全套；"
+              "test_runner.doc_only_mode=skip 可跳过", file=sys.stderr)
+    if not (_doc and _doc.get("skip")):
+        _cache_hit = None
+    _calib = False  # 批157：命中/未命中两路共读（commit_passed 的 note 字段）
+    if not (_doc and _doc.get("skip")):  # 批254：纯文档跳过不再查缓存
+        try:
+            from test_cache import lookup as _tc_lookup
+            _cache_hit = _tc_lookup(project_dir, regress_dir)
+        except Exception:
+            _cache_hit = None  # 缓存是增强不是依赖，任何异常=旁路
     if _cache_hit:
         result = dict(_cache_hit.get("result") or {})
-        result["cached"] = True
-        print(f"REGRESS-GUARD: ♻️ 测试缓存命中（同一棵树 "
-              f"{str(_cache_hit.get('key'))[:8]}, {str(_cache_hit.get('age_min'))} 分钟前"
-              f"的通过结果）——跳过全量重跑；RG_TEST_CACHE=off 可关", file=sys.stderr)
+        if _doc and _doc.get("skip"):
+            # 批254：纯文档提交——没跑就没有实测数；事件 cached 记 "doc_only"，
+            # 行尾计数对账豁免、盖章 test_result 如实写「未跑全套」
+            result["cached"] = "doc_only"
+            result["doc_only"] = True
+            record(regress_dir, "note", manifest_id, note="doc_only_skip",
+                   files=_doc.get("count"), mode="skip")
+            print("REGRESS-GUARD: 📄 纯文档提交（{} 个暂存文件全部命中 "
+                  "test_runner.doc_only_paths）——跳过全套，只做静态检查；"
+                  "test_runner.doc_only_mode=observe 可改为只记录照跑".format(
+                      _doc.get("count")), file=sys.stderr)
+        else:
+            result["cached"] = True
+            print(f"REGRESS-GUARD: ♻️ 测试缓存命中（同一棵树 "
+                  f"{str(_cache_hit.get('key'))[:8]}, {str(_cache_hit.get('age_min'))} 分钟前"
+                  f"的通过结果）——跳过全量重跑；RG_TEST_CACHE=off 可关", file=sys.stderr)
     else:
         # ─── 批156 增量档（opt-in）：config test_runner.incremental ——
         # all-or-nothing 同名映射（任一无映射/共享夹具=全量现行为）；
@@ -2317,7 +2351,12 @@ def main():
         # （诚实面=事件可查，不假装子集数是全量数）。
         _msg_late = _message_from_cmd(raw_input)
         _marker = re.search(r"[；;]\s*(\d+)\s*/\s*(\d+)\s*$", _msg_late.strip())
-        if _marker and result.get("incremental"):
+        if _marker and result.get("doc_only"):
+            # 批254：纯文档提交没跑测试，行尾计数无从对账——豁免+留痕（不假装）
+            record(regress_dir, "note", manifest_id,
+                   note="count_note_doc_only",
+                   claimed=_marker.group(0))
+        elif _marker and result.get("incremental"):
             record(regress_dir, "note", manifest_id,
                    note="count_note_incremental",
                    claimed=_marker.group(0),
@@ -2376,8 +2415,10 @@ def main():
                 update_frontmatter(manifest, {
                     "status": "done",
                     "test_verified_by": "hook",
-                    "test_result": f"{passed} passed"
-                                   + (f"，{_skip_n} skipped" if _skip_n else ""),
+                    "test_result": ("纯文档提交未跑全套（doc_only，静态检查通过）"
+                                    if result.get("doc_only") else
+                                    f"{passed} passed"
+                                    + (f"，{_skip_n} skipped" if _skip_n else "")),
                 })
             except Exception as e:
                 # 写清单失败不阻断（测试已通过，清单写入是辅助记录）
@@ -2385,7 +2426,8 @@ def main():
         record(regress_dir, "commit_passed", manifest_id,
                runner=runner, passed=result.get("passed"), total=result.get("total"),
                base_head=_git_head_sha(), coverage_pct=result.get("coverage_pct"),
-               cached=bool(result.get("cached")),
+               cached=("doc_only" if result.get("doc_only")
+                       else bool(result.get("cached"))),
                cache_key=(str(_cache_hit.get("key")) if _cache_hit else None),
                incremental=bool(result.get("incremental")),
                subset=result.get("subset"),
@@ -2406,7 +2448,12 @@ def main():
         except Exception:
             pass  # 回流是增强不是依赖
         cov_note = f"，覆盖率 {result['coverage_pct']}%" if result.get("coverage_pct") is not None else ""
-        print(f"REGRESS-GUARD: ✅ 测试通过 ({passed}){cov_note}，清单已标记 done", file=sys.stderr)
+        if result.get("doc_only"):
+            print("REGRESS-GUARD: ✅ 纯文档提交——未跑全套（静态检查通过），清单已标记 done",
+                  file=sys.stderr)
+        else:
+            print(f"REGRESS-GUARD: ✅ 测试通过 ({passed}){cov_note}，清单已标记 done",
+                  file=sys.stderr)
         _mark_expected(regress_dir, "gated")
         emit_pass()
 
@@ -2670,7 +2717,8 @@ def _precheck_main(argv):
     def _note(passed, total, cached):
         try:
             record(regress_dir, "note", manifest_id, note="precheck_run",
-                   passed=passed, total=total, cached=bool(cached))
+                   passed=passed, total=total,
+                   cached=(cached if isinstance(cached, str) else bool(cached)))
         except Exception:
             pass  # 预检留痕是增强不是依赖
 
@@ -2689,6 +2737,33 @@ def _precheck_main(argv):
         print(_merge_violations(violations), file=sys.stderr)
         sys.exit(3)
 
+    # ─── 批254（v2.8.51）纯文档预检：暂存全部命中 test_runner.doc_only_paths →
+    # 不跑全套（正式提交同样只做静态检查）；行尾计数沿用最近一次全量实测数。
+    _doc = None
+    try:
+        with open(os.path.join(regress_dir, "config.json"), encoding="utf-8") as _cf:
+            _pc_config = json.load(_cf)
+    except Exception:
+        _pc_config = {}
+    try:
+        from doc_only import classify as _doc_classify, last_full_counts as _doc_last
+        _doc = _doc_classify(project_dir, _pc_config)
+    except Exception:
+        _doc = None
+    if _doc and _doc.get("skip"):
+        _note(None, None, "doc_only")
+        _last = _doc_last(regress_dir)
+        print(f"REGRESS-GUARD: 📄 纯文档暂存（{_doc.get('count')} 个文件全部命中 "
+              "test_runner.doc_only_paths）——预检不跑全套；正式提交同样只做静态检查")
+        if _last:
+            print(f"行尾计数沿用最近一次全量实测：{_last[0]}/{_last[1]}（{_last[2]}）")
+        _esc0 = str(title or "").replace("\\", "\\\\").replace('"', '\\"')
+        print(f'提交命令骨架：git commit -m "{_esc0}；N/N"'
+              "（N/N＝最近一次全量实测数；纯文档提交不对账）")
+        sys.exit(0)
+    elif _doc and _doc.get("would_skip"):
+        print("REGRESS-GUARD (note): 本批暂存为纯文档（observe 模式）——预检仍照跑全套；"
+              "test_runner.doc_only_mode=skip 可跳过", file=sys.stderr)
     try:
         from test_cache import lookup as _tc_lookup, record as _tc_record
         hit = _tc_lookup(project_dir, regress_dir)
