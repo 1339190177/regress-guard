@@ -50,6 +50,7 @@ except ImportError:  # 旧 lib：按「没问题」处理
 
     def _mp_fallback_problems(_path):
         return []
+from manifest_fields import parse_core as _mf_parse_core  # noqa: E402  批255：approved/provisional 块读取单一来源（架构守卫：块解析正则不出 lib）
 from git_diff_analyzer import get_staged_files, filter_files, find_untracked_changes  # noqa: E402
 from test_runner import run_tests  # noqa: E402
 from history import record as _history_record  # noqa: E402
@@ -336,8 +337,43 @@ def _partial_stage_drift(project_dir):
         return []
 
 
+def _staged_nondoc_lines(project_dir, config):
+    """暂存非文档文件的新增加删除合计（批255 size_gate；--numstat 内联）。
+
+    排除：二进制（numstat 两列为 -）、锁文件（pnpm-lock.yaml、package-lock.json）、
+    doc_only_paths 命中的文档行（口径与纯文档分类器一致）。git 报错＝不确定＝0
+    （fail-open 不拦，与「没有键就不拦」同向）。"""
+    try:
+        _r = subprocess.run(
+            ["git", "-c", "core.quotepath=false", "diff", "--staged", "--numstat"],
+            cwd=project_dir, capture_output=True, text=True, timeout=10)
+        if _r.returncode != 0:
+            return 0
+        try:
+            from doc_only import load_settings as _pg_ls, match_path as _pg_match
+            _pg_mode, _pg_pats = _pg_ls(config)
+        except Exception:
+            _pg_pats = ()  # 分类器缺席＝无文档豁免面，全部计入
+        n = 0
+        for _ln in _r.stdout.splitlines():
+            _parts = _ln.split("\t")
+            if len(_parts) != 3 or not _parts[0].isdigit():
+                continue  # 二进制（-/）或异常行不计
+            _path = _parts[2].replace(os.sep, "/")
+            if os.path.basename(_path) in ("pnpm-lock.yaml", "package-lock.json"):
+                continue
+            if _pg_pats and _pg_match(_path, _pg_pats):
+                continue
+            _deleted = int(_parts[1]) if _parts[1].isdigit() else 0
+            n += int(_parts[0]) + _deleted
+        return n
+    except Exception:
+        return 0
+
+
 def _static_gate(manifest, manifest_id, tier, mp_scan, project_dir, message,
-                 diff_text="", staged_all=None, skip_count_claim=False):
+                 diff_text="", staged_all=None, skip_count_claim=False,
+                 config=None):
     """静态门禁编排（A1/A4）：返回 (violations, acceptance_state)。
 
     violations 每项 {"reason", "record"（事件附加字段）, "message"}，按检查序：
@@ -345,7 +381,8 @@ def _static_gate(manifest, manifest_id, tier, mp_scan, project_dir, message,
     （v1.41）→ partial_stage_drift（A4）→ acceptance_missing/open（v1.55，
     批253 前移）→ deepcheck_missing（121，验收通过时才查，原依赖结构不变）→
     message_no_count_claim（105，批253 静态化前移——「信息有无行尾计数」是
-    纯文本判定，不需要测试结果）。
+    纯文本判定，不需要测试结果）→ 计划闸两规则（批255：plan_not_approved／
+    size_no_justification——双键开关，缺键不开闸 fail-open）。
     skip_count_claim：--precheck 传真——预检正是去拿实测数以补行尾计数的，
     标题此时没有计数是常态，不据此拦。
     acceptance_state = (present, total, open_rows)：pass 分支的通过留痕
@@ -488,6 +525,83 @@ def _static_gate(manifest, manifest_id, tier, mp_scan, project_dir, message,
              "  python3 <插件>/hooks/scripts/pre_commit_guard.py --precheck "
              "--title \"<标题>\"\n"
              "作用域计数写中间位不受此查；S 档豁免；Revert/回滚前缀豁免。")
+
+    # ── 计划闸两规则（v2.8.52 批255，issue 9 B1–B4）──────────────
+    # 双键开关：config 缺 plan_gate.since／size_gate.block_lines＝不开闸
+    # （fail-open——别的项目零行为变化，issue 明文）。两规则共享前提：
+    # 有清单、tier M/L、非 quick、非纯文档（分类器判 all_doc；分类器缺席或
+    # 异常＝照查——不确定就拦，与 doc_only「不确定就全跑」同向）。
+    _pg = (config or {}).get("plan_gate")
+    _pg_since = str((_pg or {}).get("since") or "").strip() \
+        if isinstance(_pg, dict) else ""
+    _szg = (config or {}).get("size_gate")
+    _sz_limit = (_szg or {}).get("block_lines") if isinstance(_szg, dict) else None
+    _sz_warn = (_szg or {}).get("warn_lines") if isinstance(_szg, dict) else None
+    _sz_limit_ok = isinstance(_sz_limit, int) and not isinstance(_sz_limit, bool)
+    _sz_warn_ok = isinstance(_sz_warn, int) and not isinstance(_sz_warn, bool)
+    if (manifest is not None and tier in ("M", "L") and not quick
+            and ((_pg_since and isinstance(_pg, dict)) or _sz_limit_ok)):
+        try:
+            from doc_only import classify as _pg_classify
+            _pg_doc = _pg_classify(project_dir, config or {})
+        except Exception:
+            _pg_doc = None
+        _pg_doc_only = bool(_pg_doc and _pg_doc.get("would_skip"))
+        if not _pg_doc_only:
+            _pg_text = ""
+            try:
+                with open(manifest, encoding="utf-8", errors="replace") as _pgh:
+                    _pg_text = _pgh.read()
+            except Exception:
+                _pg_text = ""  # 读不了＝按皆空处理；清单损坏另有 fail-safe 兜底
+            # 人类手填 approved.at / 顾问临行 provisional.at = 产物直通，不拦
+            # （review54 中3：parse_core 只读 frontmatter——正文里的代码样例块
+            # 「approved:\n  at: …」不得误判成已批准）
+            _pg_core = _mf_parse_core(_pg_text)
+            _pg_approved = bool(_pg_core.get("approved_at")
+                                or _pg_core.get("provisional_at"))
+            if (_pg_since and isinstance(_pg, dict) and not _pg_approved):
+                _pg_status = str((mp_scan or {}).get("status") or "")
+                _created = str((mp_scan or {}).get("created_at") or "").strip()
+                _created_d = _created[:10]
+                # 开闸日截断：created_at 缺失/占位符/非日期＝旧单不拦；
+                # ISO 日期字符串比较，同日视为「不早于」受闸（可否决默认⑥）
+                _recent = bool(re.match(r"^\d{4}-\d{2}-\d{2}", _created_d)) \
+                    and _created_d >= _pg_since[:10]
+                if (_recent
+                        and _pg_status in ("planning", "in-progress",
+                                           "verifying", "done")):
+                    # commit_blocked 事件锚（gate_registry 对账）：reason="plan_not_approved"
+                    # review54 中1：文案按真实单号形态预算（id 24 字符＋清单路径
+                    # 46 字符，最坏合计 196）压进合并话术单项 200 字截断——判定面
+                    # （reason＋两条完整批准命令）优先；留卡点指引移 record.hint
+                    # （stderr 装不下，地层可见）。清单用仓相对路径。
+                    try:
+                        _pg_mf = os.path.relpath(manifest, project_dir)
+                    except ValueError:
+                        _pg_mf = os.path.basename(manifest)
+                    _add("plan_not_approved",
+                         f"清单 {manifest_id} 未批准({_pg_status})："
+                         "`python3 ~/.zcode/regress-guard-hooks/lib/"
+                         f"plan_approve.py {_pg_mf} --note \"…\"`；"
+                         "临行加 `--provisional --advisor \"…\"`",
+                         part="plan_gate", status=_pg_status,
+                         hint="派单没给批准命令的：不动码，在 issue 评论留卡点等领航")
+            if _sz_limit_ok:
+                _sz_n = _staged_nondoc_lines(project_dir, config or {})
+                _sz_just = _v_ok((mp_scan or {}).get("split_justification"))
+                if _sz_n > _sz_limit and not _sz_just:
+                    # commit_blocked 事件锚（gate_registry 对账）：reason="size_no_justification"
+                    _add("size_no_justification",
+                         f"本次暂存非文档改动 {_sz_n} 行，超过 size_gate.block_lines"
+                         f"（{_sz_limit}）。先拆单；确实不可再拆，在清单 frontmatter "
+                         "顶层加一行 `split_justification: \"为何不可再拆\"` 再提交。",
+                         part="size_gate", lines=_sz_n, limit=_sz_limit)
+                elif (_sz_warn_ok and not _sz_just and _sz_n > _sz_warn):
+                    print(f"REGRESS-GUARD (note): 本次暂存非文档改动 {_sz_n} 行，"
+                          f"超过 warn_lines（{_sz_warn}）——提示不拦；超过 "
+                          f"block_lines（{_sz_limit}）且清单无 split_justification "
+                          "才拦", file=sys.stderr)
 
     return violations, acc_state
 
@@ -1866,7 +1980,7 @@ def main():
     _static_v, _acceptance_state_v = _static_gate(
         manifest, manifest_id, _tier, _mp_scan, project_dir,
         _message_from_cmd(raw_input),
-        diff_text=_diff_text, staged_all=_staged_all)
+        diff_text=_diff_text, staged_all=_staged_all, config=config)
     if _static_v:
         # 批253 A1 + review54-2.8.50 #1：逐条 record 后立即消费放行牌——
         # 休眠规则（note_block 置位 _PASS）只豁免它自己那一条，不得让
@@ -2090,19 +2204,53 @@ def main():
     print("REGRESS-GUARD: 正在运行测试...", file=sys.stderr)
     # v1.85 测试结果缓存（074）：同树重试三跑全量是最大浪费；顾问裁=优化位非安全
     # 边界。命中只替代 6 节全量，6.5 验收入环照跑——验收读的是清单不是树。
-    _cache_hit = None
-    _calib = False  # 批157：命中/未命中两路共读（commit_passed 的 note 字段）
+    # ─── 批254（v2.8.51）纯文档跳全套 ────────────────────────────
+    # 人类 2026-12-04 批准：暂存文件全部命中 test_runner.doc_only_paths 的提交
+    # 不跑测试运行器（静态检查照旧）。不确定就全跑——分类器任何异常、删除/
+    # 重命名/符号链接/子模块/合并进行态/暂存为空都不算纯文档（顾问预审同向）。
+    # doc_only_mode=observe：只留痕照跑（上线观察期的回退位）。
+    _doc = None
     try:
-        from test_cache import lookup as _tc_lookup
-        _cache_hit = _tc_lookup(project_dir, regress_dir)
+        from doc_only import classify as _doc_classify
+        _doc = _doc_classify(project_dir, config)
     except Exception:
-        _cache_hit = None  # 缓存是增强不是依赖，任何异常=旁路
+        _doc = None  # 分类是增强位：任何异常＝照跑全套
+    if _doc and _doc.get("skip"):
+        _cache_hit = {"result": {"status": "pass", "runner": "none",
+                                 "passed": 0, "total": 0, "skipped": 0},
+                      "key": "doc-only", "age_min": 0}
+    elif _doc and _doc.get("would_skip"):
+        record(regress_dir, "note", manifest_id, note="doc_only_observe",
+               files=_doc.get("count"), mode=_doc.get("mode"))
+        print("REGRESS-GUARD (note): 本提交为纯文档（observe 模式）——仍照跑全套；"
+              "test_runner.doc_only_mode=skip 可跳过", file=sys.stderr)
+    if not (_doc and _doc.get("skip")):
+        _cache_hit = None
+    _calib = False  # 批157：命中/未命中两路共读（commit_passed 的 note 字段）
+    if not (_doc and _doc.get("skip")):  # 批254：纯文档跳过不再查缓存
+        try:
+            from test_cache import lookup as _tc_lookup
+            _cache_hit = _tc_lookup(project_dir, regress_dir)
+        except Exception:
+            _cache_hit = None  # 缓存是增强不是依赖，任何异常=旁路
     if _cache_hit:
         result = dict(_cache_hit.get("result") or {})
-        result["cached"] = True
-        print(f"REGRESS-GUARD: ♻️ 测试缓存命中（同一棵树 "
-              f"{str(_cache_hit.get('key'))[:8]}, {str(_cache_hit.get('age_min'))} 分钟前"
-              f"的通过结果）——跳过全量重跑；RG_TEST_CACHE=off 可关", file=sys.stderr)
+        if _doc and _doc.get("skip"):
+            # 批254：纯文档提交——没跑就没有实测数；事件 cached 记 "doc_only"，
+            # 行尾计数对账豁免、盖章 test_result 如实写「未跑全套」
+            result["cached"] = "doc_only"
+            result["doc_only"] = True
+            record(regress_dir, "note", manifest_id, note="doc_only_skip",
+                   files=_doc.get("count"), mode="skip")
+            print("REGRESS-GUARD: 📄 纯文档提交（{} 个暂存文件全部命中 "
+                  "test_runner.doc_only_paths）——跳过全套，只做静态检查；"
+                  "test_runner.doc_only_mode=observe 可改为只记录照跑".format(
+                      _doc.get("count")), file=sys.stderr)
+        else:
+            result["cached"] = True
+            print(f"REGRESS-GUARD: ♻️ 测试缓存命中（同一棵树 "
+                  f"{str(_cache_hit.get('key'))[:8]}, {str(_cache_hit.get('age_min'))} 分钟前"
+                  f"的通过结果）——跳过全量重跑；RG_TEST_CACHE=off 可关", file=sys.stderr)
     else:
         # ─── 批156 增量档（opt-in）：config test_runner.incremental ——
         # all-or-nothing 同名映射（任一无映射/共享夹具=全量现行为）；
@@ -2317,7 +2465,12 @@ def main():
         # （诚实面=事件可查，不假装子集数是全量数）。
         _msg_late = _message_from_cmd(raw_input)
         _marker = re.search(r"[；;]\s*(\d+)\s*/\s*(\d+)\s*$", _msg_late.strip())
-        if _marker and result.get("incremental"):
+        if _marker and result.get("doc_only"):
+            # 批254：纯文档提交没跑测试，行尾计数无从对账——豁免+留痕（不假装）
+            record(regress_dir, "note", manifest_id,
+                   note="count_note_doc_only",
+                   claimed=_marker.group(0))
+        elif _marker and result.get("incremental"):
             record(regress_dir, "note", manifest_id,
                    note="count_note_incremental",
                    claimed=_marker.group(0),
@@ -2376,8 +2529,10 @@ def main():
                 update_frontmatter(manifest, {
                     "status": "done",
                     "test_verified_by": "hook",
-                    "test_result": f"{passed} passed"
-                                   + (f"，{_skip_n} skipped" if _skip_n else ""),
+                    "test_result": ("纯文档提交未跑全套（doc_only，静态检查通过）"
+                                    if result.get("doc_only") else
+                                    f"{passed} passed"
+                                    + (f"，{_skip_n} skipped" if _skip_n else "")),
                 })
             except Exception as e:
                 # 写清单失败不阻断（测试已通过，清单写入是辅助记录）
@@ -2385,7 +2540,8 @@ def main():
         record(regress_dir, "commit_passed", manifest_id,
                runner=runner, passed=result.get("passed"), total=result.get("total"),
                base_head=_git_head_sha(), coverage_pct=result.get("coverage_pct"),
-               cached=bool(result.get("cached")),
+               cached=("doc_only" if result.get("doc_only")
+                       else bool(result.get("cached"))),
                cache_key=(str(_cache_hit.get("key")) if _cache_hit else None),
                incremental=bool(result.get("incremental")),
                subset=result.get("subset"),
@@ -2406,7 +2562,12 @@ def main():
         except Exception:
             pass  # 回流是增强不是依赖
         cov_note = f"，覆盖率 {result['coverage_pct']}%" if result.get("coverage_pct") is not None else ""
-        print(f"REGRESS-GUARD: ✅ 测试通过 ({passed}){cov_note}，清单已标记 done", file=sys.stderr)
+        if result.get("doc_only"):
+            print("REGRESS-GUARD: ✅ 纯文档提交——未跑全套（静态检查通过），清单已标记 done",
+                  file=sys.stderr)
+        else:
+            print(f"REGRESS-GUARD: ✅ 测试通过 ({passed}){cov_note}，清单已标记 done",
+                  file=sys.stderr)
         _mark_expected(regress_dir, "gated")
         emit_pass()
 
@@ -2670,7 +2831,8 @@ def _precheck_main(argv):
     def _note(passed, total, cached):
         try:
             record(regress_dir, "note", manifest_id, note="precheck_run",
-                   passed=passed, total=total, cached=bool(cached))
+                   passed=passed, total=total,
+                   cached=(cached if isinstance(cached, str) else bool(cached)))
         except Exception:
             pass  # 预检留痕是增强不是依赖
 
@@ -2682,13 +2844,40 @@ def _precheck_main(argv):
 
     violations, _acc = _static_gate(
         manifest, manifest_id, tier, mp_scan, project_dir, title,
-        diff_text=diff_text, staged_all=staged_all,
+        diff_text=diff_text, staged_all=staged_all, config=config,
         skip_count_claim=True)  # 预检正是去拿实测数补行尾计数的
     if violations:
         _note(None, None, False)
         print(_merge_violations(violations), file=sys.stderr)
         sys.exit(3)
 
+    # ─── 批254（v2.8.51）纯文档预检：暂存全部命中 test_runner.doc_only_paths →
+    # 不跑全套（正式提交同样只做静态检查）；行尾计数沿用最近一次全量实测数。
+    _doc = None
+    try:
+        with open(os.path.join(regress_dir, "config.json"), encoding="utf-8") as _cf:
+            _pc_config = json.load(_cf)
+    except Exception:
+        _pc_config = {}
+    try:
+        from doc_only import classify as _doc_classify, last_full_counts as _doc_last
+        _doc = _doc_classify(project_dir, _pc_config)
+    except Exception:
+        _doc = None
+    if _doc and _doc.get("skip"):
+        _note(None, None, "doc_only")
+        _last = _doc_last(regress_dir)
+        print(f"REGRESS-GUARD: 📄 纯文档暂存（{_doc.get('count')} 个文件全部命中 "
+              "test_runner.doc_only_paths）——预检不跑全套；正式提交同样只做静态检查")
+        if _last:
+            print(f"行尾计数沿用最近一次全量实测：{_last[0]}/{_last[1]}（{_last[2]}）")
+        _esc0 = str(title or "").replace("\\", "\\\\").replace('"', '\\"')
+        print(f'提交命令骨架：git commit -m "{_esc0}；N/N"'
+              "（N/N＝最近一次全量实测数；纯文档提交不对账）")
+        sys.exit(0)
+    elif _doc and _doc.get("would_skip"):
+        print("REGRESS-GUARD (note): 本批暂存为纯文档（observe 模式）——预检仍照跑全套；"
+              "test_runner.doc_only_mode=skip 可跳过", file=sys.stderr)
     try:
         from test_cache import lookup as _tc_lookup, record as _tc_record
         hit = _tc_lookup(project_dir, regress_dir)

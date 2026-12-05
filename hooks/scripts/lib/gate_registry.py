@@ -163,6 +163,14 @@ GATES = {
         "form", "活跃清单的 frontmatter 不是合法 YAML（装了 PyYAML 的机器才判得出）",
         "按报出的行列修清单那一行——纯量的续行要比它的键缩进得更深",
         "批246：批245 的清单续行与键齐平，静默退兜底把复验命令截坏"),
+    "plan_not_approved": _g("form", "开闸后的中大型代码单没有批准或临行记录就提交",
+                            "人类已确认：plan_approve.py <清单> --note；"
+                            "预授权+预审无异议：同命令加 --provisional --advisor；"
+                            "派单没给批准命令就留卡点等领航",
+                            "批255：12-05 摸排 70 张可查清单 58 张未走计划流程，文字约定挡不住"),
+    "size_no_justification": _g("form", "单次暂存非文档行数超 size_gate.block_lines 且清单无 split_justification",
+                                "先拆单；确实不可再拆在清单 frontmatter 顶层写 split_justification 后再提交",
+                                "批255：超 900 行的单高级意见率 44%（12-05 摸排）"),
     # ── hygiene：卫生 ─────────────────────────────────────────────
     "untracked_files": _g("hygiene", "有未跟踪文件没在清单里归属",
                           "/regress-track 回写进清单留痕，或确认不该入库后处理掉",

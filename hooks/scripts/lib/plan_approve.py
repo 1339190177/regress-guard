@@ -23,6 +23,7 @@
 """
 import argparse
 import glob
+import json
 import os
 import re
 import subprocess
@@ -33,7 +34,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import journal
 from journal import journal_append, load_journal
 from manifest_fields import frontmatter, field, block_value  # v1.20 单一来源
-from manifest_parser import ears_extract  # 批152 判据批准位
+from manifest_parser import ears_extract, parse_frontmatter  # 批152 判据 / 批255 卡校验
 
 # 行首（无缩进）的 status 行——脆弱点的缩进 status 不受影响
 _STATUS_LINE = re.compile(r"^status:\s*\S+.*$", re.M)
@@ -279,6 +280,130 @@ def _advisor_verdict(mid, manifest_dir):
         if e.get("kind") == "plan_advisor_review" and e.get("manifest_id") == mid:
             verdict = str(e.get("verdict") or "").strip().lower()
     return verdict
+
+
+# ── 批255（v2.8.52）：批准前验收卡校验（issue 9 B5）──────────────
+# 触发条件全 AND，缺一跳过：tier M/L、非 quick、planned_changes 含非文档文件、
+# created_at 不早于 plan_gate.since、config 有该键（没有键＝不开闸 fail-open）。
+# 全部校验先于写盘——拒绝时清单与 journal 原样不动（批225 读先于写不变式同向）。
+# --provisional 路径不做卡校验（临行授权来自人类预授权，卡是给正式批准的）。
+
+_SIX_SLOTS = ("空态与首末条", "跨态残留", "并发与重复提交",
+              "旧数据与旧调用方", "权限闸", "失败与中断")
+_WHEN_LIMIT = 8  # 验收判据行上限（ears_extract 同族逻辑行合并口径，可否决默认④）
+
+
+def _project_cfg(mdir):
+    """项目 config.json（卡校验的 plan_gate.since 读点）；读不到＝空＝不开闸。"""
+    try:
+        with open(os.path.join(os.path.dirname(mdir), "config.json"),
+                  encoding="utf-8") as f:
+            cfg = json.load(f)
+        return cfg if isinstance(cfg, dict) else {}
+    except Exception:
+        return {}
+
+
+def _slot_cell_ok(cell):
+    """六槽第三列合规：非空、无 {{ 占位、无 TODO；只写「不适用」须带理由。"""
+    c = str(cell or "").strip()
+    if not c or "{{" in c or c.upper() == "TODO":
+        return False
+    return c != "不适用"  # 「不适用，因为…」才算带理由
+
+
+def _six_slot_table(text):
+    """正文里的「边界六槽」节（##/### 均可）。返回 (节文本 or None, {槽名: 第三列})。"""
+    m = re.search(r"^#{1,3} [^\n]*边界六槽.*?(?=^#{1,3} |\Z)", text, re.M | re.S)
+    if not m:
+        return None, {}
+    sec = m.group(0)
+    cells = {}
+    for line in sec.splitlines():
+        s = line.strip()
+        if not s.startswith("|"):
+            continue
+        row = [c.strip() for c in s.strip("|").split("|")]
+        if len(row) < 3 or not row[0] or set(row[0]) <= {"-", ":", " "}:
+            continue  # 分隔行/畸形行不进表
+        cells[row[0]] = row[2]
+    return sec, cells
+
+
+def _when_rows(path):
+    """验收标准节的 - When 逻辑行数（ears_extract 同族口径；节缺席=0）。"""
+    try:
+        present, rows = ears_extract(path)
+    except Exception:
+        return 0
+    if not present:
+        return 0
+    return sum(1 for r in rows if str(r).strip().startswith("When"))
+
+
+def _approval_card(path, fm, content, mdir):
+    """批准前验收卡。返回 (problems, table_text)：problems 空=放行。
+
+    table_text=六槽表原文（通过时随准入回执打印，方便贴批量确认卡）。
+    触发条件不齐 → ([], "")。调用方约束：problems 非空时必须打印并 return 2，
+    不得先做任何写盘。"""
+    cfg = _project_cfg(mdir)
+    pg = cfg.get("plan_gate")
+    since = str((pg or {}).get("since") or "").strip() if isinstance(pg, dict) else ""
+    if not since:
+        return [], ""
+    if (field(fm, "tier").strip().upper() or "M") not in ("M", "L"):
+        return [], ""
+    if field(fm, "mode").strip() == "quick":
+        return [], ""
+    created = field(fm, "created_at").strip()
+    created_d = created[:10]
+    # 缺失/占位符（{{DATE}}）/非日期＝旧单；同日视为「不早于」受闸（可否决默认⑥）
+    if not re.match(r"^\d{4}-\d{2}-\d{2}", created_d) or created_d < since[:10]:
+        return [], ""
+    # planned_changes 含非文档文件才设卡（纯文档计划不设卡；口径与守卫豁免面一致）
+    files = []
+    try:
+        data = parse_frontmatter(path) or {}
+        for e in (data.get("planned_changes") or []):
+            if isinstance(e, dict) and str(e.get("file") or "").strip():
+                files.append(str(e["file"]).replace(os.sep, "/"))
+    except Exception:
+        files = []
+    if files:
+        try:
+            from doc_only import load_settings as _ls, match_path as _mt
+            _ls_mode, pats = _ls(cfg)
+        except Exception:
+            pats = ()
+        if pats and all(_mt(f, pats) for f in files):
+            return [], ""
+    # ── 校验体（到此触发条件齐了）──
+    problems = []
+    sec, cells = _six_slot_table(content)
+    if sec is None:
+        problems.append("正文缺「边界六槽」节（## 或 ### 标题＋六行表格：空态与首末条/"
+                        "跨态残留/并发与重复提交/旧数据与旧调用方/权限闸/失败与中断；"
+                        "第三列写处理方式，不适用必须带理由）")
+    else:
+        for slot in _SIX_SLOTS:
+            if slot not in cells:
+                problems.append(f"「边界六槽」缺行：{slot}")
+            elif not _slot_cell_ok(cells[slot]):
+                problems.append(f"「边界六槽」{slot} 第三列不合规"
+                                "（空/占位 {{…}}/TODO/只写「不适用」不带理由都不算）")
+    n_when = _when_rows(path)
+    just = field(fm, "split_justification").strip()
+    just_ok = bool(just) and "{{" not in just and just.upper() != "TODO"
+    if n_when > _WHEN_LIMIT and not just_ok:
+        problems.append(f"验收标准 - When 判据 {n_when} 行，超过上限 {_WHEN_LIMIT}"
+                        "——先拆单；确实不可再拆在 frontmatter 顶层加 "
+                        'split_justification: "为何不可再拆"')
+    table_text = ""
+    if not problems and sec:
+        table_text = "🧾 边界六槽（批准时随准入回执）：\n" + "\n".join(
+            ln for ln in sec.splitlines() if ln.strip().startswith("|"))
+    return problems, table_text
 
 
 def _ears_display(manifest_path, tier):
@@ -663,6 +788,16 @@ def main():
         print(f"plan_approve: 无需批准（当前 status={status}）", file=sys.stderr)
         return 1
 
+    # 批255：批准前验收卡校验——在任何写盘之前完成（拒绝时清单与 journal
+    # 原样不动）；--provisional 路径不经过这里。
+    _card_problems, _card_table = _approval_card(path, fm, content, mdir)
+    if _card_problems:
+        print("plan_approve: 验收卡未过，拒绝批准（清单与 journal 原样未动）：",
+              file=sys.stderr)
+        for _cp in _card_problems:
+            print(f"  · {_cp}", file=sys.stderr)
+        return 2
+
     drift, dfields = _drift_info(fm, mdir)
     human_at = block_value(fm, "approved", "at")  # 人类产物直通的时间戳——保留，不覆盖
     at = human_at or datetime.now().isoformat(timespec="seconds")
@@ -692,6 +827,9 @@ def main():
     # 批152：批准回执带 EARS 判据段（M/L）——判据前置的轻量机器位
     if ears_block:
         print(ears_block)
+    # 批255：六槽表随准入回执一起打印（批准时过目，方便贴批量确认卡）
+    if _card_table:
+        print(_card_table)
     # 批242：准入回执——同一套门禁判据，从提交时前移到批准时（只报不拦）
     report = _emit_entry_report(path, mdir, fm, mid)
     try:
