@@ -619,6 +619,30 @@ full_calibration` 的 **base_head 去重**计数（amend/同树重试的重复�
   「纯文档提交未跑全套」而不是 0/0。预检提示行尾计数沿用最近一次全量实测数。
 - 仍照跑的：held-out 束（只看 hooks/ scripts/ 暂存）、验收入环留痕、全部静态检查。
 
+## 计划闸（v2.8.52 批255：未批准不提交＋超大无理由不提交）
+
+双键开关（`.regress/config.json` 顶层，**缺键不开闸**——别的项目零行为变化）：
+`"plan_gate": {"since": "2026-12-08"}`（开闸日，只管之后新建的清单）、
+`"size_gate": {"block_lines": 900, "warn_lines": 400}`。
+
+- `plan_not_approved`（form）：M/L 档、非 quick、非纯文档、status
+  planning/in-progress/verifying/done、`approved.at` 与 `provisional.at`
+  皆空、`created_at` 不早于开闸日（缺失/占位符＝旧单不拦）——全 AND 才拦。
+  提示含两条批准命令（人工 `plan_approve.py <清单> --note`；预授权+顾问
+  预审无异议加 `--provisional --advisor`）。人类手填 approved.at 直通保留。
+- `size_no_justification`（form）：M/L、非 quick、非纯文档、单次暂存
+  非文档新增加删除合计超 `block_lines`（排除二进制与
+  pnpm-lock.yaml/package-lock.json）且清单 frontmatter 顶层无
+  `split_justification`。`warn_lines` 只出 stderr 提示不拦。
+- 批准前验收卡（`plan_approve.py` 批准路径，B5）：触发条件同上且
+  planned_changes 含非文档文件；正文须有「边界六槽」节（##/### 均可，
+  表格六行：空态与首末条/跨态残留/并发与重复提交/旧数据与旧调用方/权限闸/
+  失败与中断——第三列非空、无 `{{…}}`/TODO、只写「不适用」须带理由）；
+  「## 验收标准」下 `- When` 逻辑行 ≤8（ears_extract 同族合并口径），
+  超过须顶层 `split_justification`。不过：exit 2 逐条点名，清单与 journal
+  原样不动（全部校验先于写盘）；通过：六槽表随准入回执打印。
+  `--provisional` 不做卡校验。
+
 ## 并行测试档（v1.106.0 批157：16 核闲置跑 118s 串行的对症药）
 
 **opt-in**：config `test_runner.parallel` —— `true` = `-n auto`；正整数 =
