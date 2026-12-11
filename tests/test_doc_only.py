@@ -17,6 +17,8 @@ from test_pre_commit_guard import (  # noqa: E402
     _ACC_OK, _M_FULL, _counting_runner, _runner_count, _run_precheck,
     _write_manifest, project, read_history, run_guard)
 
+project  # pytest 夹具导入面：夹具按本模块命名空间解析，裸引用示使用（ruff F401/F811 静音）
+
 _M_WITH_DOC = _M_FULL.replace(
     '  - id: F1\n    file: "src/app.js"\n    type: method-logic\n',
     '  - id: F1\n    file: "src/app.js"\n    type: method-logic\n'
@@ -210,7 +212,7 @@ def test_commit_mixed_still_runs_full(project):
     assert code == 0, err
     assert _runner_count(project) == 1
     passed = [e for e in read_history(project) if e.get("event") == "commit_passed"][-1]
-    assert passed.get("cached") is not "doc_only" and "doc_only" not in err.split("test_runner")[0]
+    assert passed.get("cached") != "doc_only" and "doc_only" not in err.split("test_runner")[0]
 
 
 def test_observe_mode_runs_full_and_leaves_note(project):

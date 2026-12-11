@@ -51,6 +51,9 @@ SAFETY_CRITICAL = (
     "test_failed", "fragile_verify_failed", "fragile_point_open", "heldout_regression",
     "heldout_refreeze_needed", "secret_leak", "deps_vulnerable", "cross_session_clash",
     "no_test_runner",
+    # 批256返修2：休眠放行后 emit_block 返回会落回 mine_list[0]（blocked 锚）——
+    # 这条必须永远 safety，不得改出 safety 类
+    "attribution_no_anchor",
 )
 
 

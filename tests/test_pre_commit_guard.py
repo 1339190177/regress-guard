@@ -2914,10 +2914,9 @@ def test_a4_precheck_cache_key_isolated_between_worktrees(tmp_path):
 
 def _hook_call(tmp_path, a, b, payload_cwd, cmd, extra_env=None):
     """直接喂钩子：进程 cwd=a（会话锚点=主仓根）、env=a、载荷 cwd=payload_cwd。"""
-    import pathlib
     import tempfile
     a, b = str(a), str(b)
-    p = pathlib.Path(tempfile.mkdtemp(prefix="hookcall-", dir=str(tmp_path)))
+    tempfile.mkdtemp(prefix="hookcall-", dir=str(tmp_path))  # 隔离临时仓目录（仅取副作用）
     env = dict(os.environ)
     env.pop("CLAUDE_SESSION_ID", None)
     env.pop("ZCODE_SESSION_ID", None)
@@ -2959,7 +2958,6 @@ def _wt_pair_two_manifests(tmp_path):
 def test_hook_project_dir_follows_payload_cwd(tmp_path):
     """验收①：钩子载荷 tool_input.cwd=B（作业树）、命令无 cd 段、进程 cwd=A、
     env=A → project_dir=B（阻断归因 RB、history 落 B，不落 A）。"""
-    import subprocess as sp
     a, b = _wt_pair_two_manifests(tmp_path)
     r = _hook_call(tmp_path, a, b, payload_cwd=str(b),
                    cmd="git commit -m 提交（RB）；1/1")

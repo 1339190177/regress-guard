@@ -1480,13 +1480,160 @@ def main():
         return out
 
     if mine:
+        def _message_ref_done(mine_list):
+            """提交信息里的清单号，只认「已完成清单的收尾提交」（批256，v2.8.53）。
+
+            病例（2026-12-10，环境安装仓 006/005）：done 清单不在活跃集，它的收尾
+            提交在场时打分无胜者，兜底落到 blocked 邻居＝一个挂起任务冻结全仓
+            提交。信息是归属声明，但任意提交写上一个 done 清单的编号就能借它
+            过检——四条全中才返回 (路径, id)：
+              ① 编号对应一份真实清单，status=done，且不在活跃候选里（活跃的
+                 已由打分裁决过，信息不能翻案）；
+              ② 暂存的实现文件（去掉 .regress/** 与通用件）全部在该清单声明内
+                 ——夹带一个没声明的文件就不认；
+              ③ 该清单自己的文件在本次暂存里——收尾提交带着清单走；清单收尾
+                 之后的改动不算，得重开清单或立新清单；
+              ④ 只在「打分无胜者」或「打分胜者是 blocked」时才轮到它：证据
+                 永远优先，blocked 不该挡住合法的 done 交付。
+            编号认法与 2.6 节提交信息早查一致：全 ID（REGRESS-2026-256、
+            REGRESS-261209-858d97c5）或括号缩写（（256）、（858d97c5）），新旧
+            编号都认。多份清单都命中时按文件名序先到先判；先碰到的那份不是
+            done 或不被采信，整个不采信（保守）。"""
+            try:
+                msg = _message_from_cmd(raw_input) or ""
+            except Exception:
+                msg = ""
+            refs = set(re.findall(
+                r"(?<![0-9A-Za-z])REGRESS-[0-9A-Za-z]+(?:-[0-9A-Za-z]+)*", msg)) | set(
+                re.findall(r"[（(]\s*((?:REGRESS-)?[0-9A-Za-z][0-9A-Za-z-]*)", msg))
+            if not refs:
+                return None
+            mdir = os.path.join(regress_dir, "manifests")
+            try:
+                names = sorted(os.listdir(mdir))
+            except OSError:
+                names = []
+            active_paths = {p for p, _ in mine_list}
+            for name in names:
+                if not name.endswith(".md"):
+                    continue
+                p = os.path.join(mdir, name)
+                try:
+                    with open(p, encoding="utf-8", errors="replace") as fh:
+                        text = fh.read()
+                except OSError:
+                    continue
+                # 预筛：只认 id: 行的精确命中。全文子串会把标题/正文里的普通词
+                # 当编号命中——feat(regress): 的 refs 含 regress，通途 1436 份
+                # 清单里 1323 份含这个词，等于预筛被击穿回到全量解析。id 行取
+                # 不到（格式异常）或取到的不是裸值/引号值形态（行尾尾注、折叠
+                # 块、带标签——批256 返修2，S22）都不跳过，照旧走解析，避免
+                # 静默漏借
+                m = re.search(r"^id:[ \t]*(.+?)[ \t]*$", text, re.M)
+                if m:
+                    pid0 = m.group(1).strip().strip("\"'")
+                    if re.fullmatch(r"[-0-9A-Za-z_.]+", pid0) and not any(
+                            r == pid0 or r == pid0.rsplit("-", 1)[-1]
+                            for r in refs):
+                        continue
+                pd = parse_frontmatter(p) or {}
+                pid = str(pd.get("id") or "")
+                short = pid.rsplit("-", 1)[-1] if pid else ""
+                if not pid or not any(r == pid or r == short for r in refs):
+                    continue
+                status = str(pd.get("status") or "")
+                if status != "done" or p in active_paths:
+                    # 指向的是未完成/blocked 的清单：交给证据链与各自的门禁分支。
+                    # 批256 返修（S13/S15）：这个分支也记账，对账才不缺事件锚
+                    try:
+                        record(regress_dir, "note", pid,
+                               note="message_ref_rejected",
+                               why="指向一份 %s 清单" % (status or "未知状态"))
+                    except Exception:
+                        pass
+                    print("REGRESS-GUARD (warning): 信息里的清单号（%s）指向一份"
+                          " %s 清单，不能借它归因。"
+                          % (short, status or "未知状态"), file=sys.stderr)
+                    return None
+                why = []
+                try:
+                    staged_all = {s.replace(os.sep, "/")
+                                  for s in _staged_unfiltered()}
+                except Exception:
+                    staged_all = set()
+                staged_ci = {os.path.normcase(s) for s in staged_all}
+                scored = set()
+                for f in staged_all:
+                    base = f.rsplit("/", 1)[-1]
+                    # 点文件按整个基名比（批256 返修，S20）：
+                    # ".gitignore".split(".")[0] 是空串，旧的单一 split 口径
+                    # 让它永远比不中 _GENERIC_BASENAMES、被当成实现文件
+                    if (not f.startswith(".regress/")
+                            and base not in _GENERIC_BASENAMES
+                            and base.split(".")[0] not in _GENERIC_BASENAMES):
+                        scored.add(f)
+                declared = set(_in_commit_space(get_all_changed_files(p)))
+                outside = sorted(scored - declared)
+                if outside:
+                    why.append("暂存文件不在该清单的声明里（"
+                               + "、".join(outside[:5]) + "）")
+                try:
+                    top = _git_top(_commit_dir())
+                except Exception:
+                    top = ""
+                rel = ""
+                if top:
+                    try:
+                        rel = (os.path.relpath(os.path.abspath(p), top)
+                               .replace(os.sep, "/"))
+                    except ValueError:
+                        rel = ""  # Windows 跨盘 relpath 抛 ValueError——按取不到处理
+                if not rel:
+                    # 批256 返修2（低c）：git 失败/超时取不到 top 与嵌套布局是
+                    # 两回事，单列一条 why；relpath 异常按同一条处理
+                    why.append("取不到提交所在仓的顶层目录——判不了清单文件是否"
+                               "随提交暂存")
+                elif rel.startswith(".."):
+                    # 批256 返修（嵌套布局）：治理层在父目录、提交在子仓时清单
+                    # 不在提交仓里，rel 以 .. 开头——跟「没随提交暂存」是两回事，
+                    # 话说准了才知道这条路整体走不通
+                    why.append("清单文件不在本次提交所在的仓里（治理层在上一层）"
+                               "——这种布局下不能借号收尾；清单收尾之后的改动请"
+                               "重开清单或立新清单")
+                elif os.path.normcase(rel) not in staged_ci:
+                    # 两边都过 normcase 再比（Windows 大小写不敏感文件系的保险）
+                    why.append("该清单自己的文件没有随本次提交暂存——只有收尾提交"
+                               "能借用它，清单收尾之后的改动请重开清单或立新清单")
+                if why:
+                    print("REGRESS-GUARD (warning): 信息里的清单号（%s）未被采信："
+                          "%s" % (short, "；".join(why)), file=sys.stderr)
+                    try:
+                        record(regress_dir, "note", pid,
+                               note="message_ref_rejected",
+                               why="；".join(why)[:200])
+                    except Exception:
+                        pass
+                    return None
+                record(regress_dir, "note", pid, note="attribution_by_message_ref",
+                       tightened="done+declared+manifest-staged")
+                return (p, pid)
+            return None
+
         def _attribute_mine(mine_list, staged):
             """归因（v1.86.2，088）：多活跃清单在场按 staged 交集选归因者。
 
             run8 双标本根治：旧 mine[0]（文件名倒序首个）与提交文件无关且不筛
             临行状态——planning 清单被路过盖 done（084）、真清单反漏盖
             （081/082/083）。planning（未临行）不参与交集归因；全无交集=异常态
-            回退有 provisional 戳者保检查面（弱化不允许），再退旧序。"""
+            回退有 provisional 戳者保检查面（弱化不允许），再退旧序。
+
+            批256（2026-12-11，006/005 劫持实证回写）：done 清单不在活跃集
+            （上游 active 词表），其收尾提交在场时归因候选只剩邻居——兜底曾落
+            blocked 清单＝一个挂起任务冻结全仓提交。顺序改为：
+              证据（打分）→ 信息清单号（仅限 done 清单的收尾提交，见
+              _message_ref_done）→ provisional → 第一个非 planning/blocked →
+              planning → 全是 blocked 时给指引起拦。planning 仍是最后的锚
+              （原行为）；blocked 永不当锚。"""
             staged_set = {s.replace(os.sep, "/") for s in staged}
             best, best_n, best_bsize = None, 0, 0
             for p, mid in mine_list:
@@ -1508,16 +1655,52 @@ def main():
                     # review54-2.8.50 #5：id 终判只在边界规模相同时生效——
                     # 否则窄者先遍历时宽者靠字典序反超精准属主
                     best, best_n, best_bsize = (p, mid), n, bsize
+            # 批256：证据优先。只有「无胜者」或「胜者是 blocked」时，信息里
+            # 的清单号才有发言权（且只认 done 清单的收尾提交）
+            best_blocked = bool(best) and str(
+                (parse_frontmatter(best[0]) or {}).get("status") or ""
+            ) == "blocked"
+            if best is None or best_blocked:
+                ref = _message_ref_done(mine_list)
+                if ref:
+                    return ref
             if best:
                 return best
             for p, mid in mine_list:
-                if (parse_frontmatter(p) or {}).get("provisional"):
+                # 批256 返修（S18/S19）：--provisional 临行后又 --block 的清单，
+                # provisional 块还在（_set_blocked 只改 status 行）——status 已是
+                # blocked 的不得再因旧戳当兜底锚，与「blocked 永不当锚」同一劫持面
+                parsed = parse_frontmatter(p) or {}
+                if parsed.get("provisional") and str(
+                        parsed.get("status") or "") != "blocked":
                     return (p, mid)
             # 修复（055/056 标本）：fallback 不落 planning——planning 清单未临行、
             # 边界不含实施文件，落上去必然 untracked 误拦（归因到 044 拼音计划实证）。
+            # 批256：也不落 blocked——blocked 是别的任务在等人类，劫持它当归因锚
+            # ＝一个挂起任务冻结全仓提交（006/005 实证）。
             for p, mid in mine_list:
-                if str((parse_frontmatter(p) or {}).get("status") or "") != "planning":
+                if str((parse_frontmatter(p) or {}).get("status") or "") not in (
+                        "planning", "blocked"):
                     return (p, mid)
+            # 候选只剩 planning/blocked：planning 留作最后的锚（原行为——只有
+            # planning 时原版落 mine_list[0]）；全是 blocked 才给指引起拦（fail-closed）
+            for p, mid in mine_list:
+                if str((parse_frontmatter(p) or {}).get("status") or "") == "planning":
+                    return (p, mid)
+            # commit_blocked 事件锚（gate_registry 对账）：reason="attribution_no_anchor"
+            record(regress_dir, "commit_blocked", "",
+                   reason="attribution_no_anchor")
+            emit_block(
+                "提交被拦：这份提交找不到能归属的清单——仓库里未完成的清单只剩 "
+                "blocked（等人类），或信息里的清单号未被采信（原因见上方 warning）。\n\n"
+                "出路：\n"
+                "  1. 本提交是某个已完成清单的收尾提交 → 信息里写它的清单号"
+                "（如「（006）」），暂存它声明的实现文件，并把它自己的清单文件一并暂存"
+                "（清单与代码不在同一个仓的嵌套布局下这条路走不通，直接走 2 或 3）；\n"
+                "  2. 清单收尾之后又改了东西 → 先重开那份清单"
+                "（plan_approve.py 清单路径 --reopen --reason …）或立新清单；\n"
+                "  3. blocked 清单在等人类 → 解阻或收尾后，再提交它自己的文件。\n"
+            )
             return mine_list[0]
 
         manifest, manifest_id = _attribute_mine(mine, _staged_list())
@@ -2341,7 +2524,7 @@ def main():
             record(regress_dir, "note", manifest_id,
                    note="test_skipped_present", skipped=_skip_n, runner=runner)
             print(f"REGRESS-GUARD (note): 跳过不是通过——实测 {passed} 另有 "
-                  f"{_skip_n} skipped（已留痕；M/L 盖章将被拦，"
+                  f"{_skip_n} skipped（已留痕；M/L 盖章或借号将被拦，"
                   "config test_runner.allow_skips=true 可显式承认）",
                   file=sys.stderr)
         # 行尾计数对账（v1.87.1，092 晚查）：「；N/N」结尾=套件计数宣称（家规
@@ -2394,6 +2577,9 @@ def main():
             # （外部评审实证洞："1 passed, 1 skipped"曾被盖成全过）。逃生三路：
             # config test_runner.allow_skips=true（xfail 型项目显式承认）/
             # S 档 / quick 模式——与验收入环同构的豁免面。
+            # 批256 返修2（S21）：检查在 done/非 done 分叉之前——借号路径上的
+            # done 是会话手写的，收尾提交正是让它在历史上变成 done 的那次提交，
+            # 先手写 done 再借号不得绕过本闸。
             if (_skip_n and _tier in ("M", "L")
                     and str((_mp_scan or {}).get("mode") or "") != "quick"
                     and (config.get("test_runner") or {}).get("allow_skips") is not True):
@@ -2411,18 +2597,27 @@ def main():
                     "承认（开着即负债，review 时会看到）\n"
                     "  ③ S 档/quick 模式清单（豁免面与验收入环一致）"
                 , "done_with_skips")
-            try:
-                update_frontmatter(manifest, {
-                    "status": "done",
-                    "test_verified_by": "hook",
-                    "test_result": ("纯文档提交未跑全套（doc_only，静态检查通过）"
-                                    if result.get("doc_only") else
-                                    f"{passed} passed"
-                                    + (f"，{_skip_n} skipped" if _skip_n else "")),
-                })
-            except Exception as e:
-                # 写清单失败不阻断（测试已通过，清单写入是辅助记录）
-                print(f"REGRESS-GUARD: ⚠️ 清单更新失败（不影响放行）: {e}", file=sys.stderr)
+            if _attrib_status == "done":
+                # 批256 返修（S2 主会话实证）：借号放行不重复盖章——收尾提交刚把
+                # 这份 done 清单提交出去，update_frontmatter 若再写它，文件当场变脏
+                # （1183→1192 字节；重排 YAML 还会剥引号、丢字段）。清单文件保持
+                # 提交时的样子，只记一条 note 留痕
+                record(regress_dir, "note", manifest_id,
+                       note="done_not_restamped")
+            else:
+                try:
+                    update_frontmatter(manifest, {
+                        "status": "done",
+                        "test_verified_by": "hook",
+                        "test_result": ("纯文档提交未跑全套（doc_only，静态检查通过）"
+                                        if result.get("doc_only") else
+                                        f"{passed} passed"
+                                        + (f"，{_skip_n} skipped" if _skip_n else "")),
+                    })
+                except Exception as e:
+                    # 写清单失败不阻断（测试已通过，清单写入是辅助记录）
+                    print(f"REGRESS-GUARD: ⚠️ 清单更新失败（不影响放行）: {e}",
+                          file=sys.stderr)
         record(regress_dir, "commit_passed", manifest_id,
                runner=runner, passed=result.get("passed"), total=result.get("total"),
                base_head=_git_head_sha(), coverage_pct=result.get("coverage_pct"),
@@ -2448,11 +2643,15 @@ def main():
         except Exception:
             pass  # 回流是增强不是依赖
         cov_note = f"，覆盖率 {result['coverage_pct']}%" if result.get("coverage_pct") is not None else ""
+        # 批256 返修2：借号归因时清单本来就是 done、未重复盖章——「已标记」
+        # 不再准确，最小订正（仓内测试对原话术无钉）
+        _done_note = ("清单为 done（借号归因，保持收尾时原样）"
+                      if _attrib_status == "done" else "清单已标记 done")
         if result.get("doc_only"):
-            print("REGRESS-GUARD: ✅ 纯文档提交——未跑全套（静态检查通过），清单已标记 done",
-                  file=sys.stderr)
+            print("REGRESS-GUARD: ✅ 纯文档提交——未跑全套（静态检查通过），"
+                  + _done_note, file=sys.stderr)
         else:
-            print(f"REGRESS-GUARD: ✅ 测试通过 ({passed}){cov_note}，清单已标记 done",
+            print(f"REGRESS-GUARD: ✅ 测试通过 ({passed}){cov_note}，" + _done_note,
                   file=sys.stderr)
         _mark_expected(regress_dir, "gated")
         emit_pass()
